@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# x-ui / SSR 端口限速与流量管理面板 5.1 (双核免锁·ipset位图极静版)
+# x-ui / SSR 端口限速与流量管理面板 5.2 (双核免锁·ipset位图稳健版)
 # 彻底终结 300+ 端口下系统空载/低载时 ksoftirqd 占满 30%~50% CPU 的世纪难题：
 # 1. 彻底淘汰 1000+ 条 iptables 规则的线性遍历！改用内核级 ipset bitmap:port O(1) 哈希位图
 # 2. 无论监控 10 个端口还是 1000 个端口，全系统仅需 2 条 iptables 规则，单周期纳秒级命中！
@@ -14,6 +14,8 @@ CONFIG="$BASE_DIR/xui_rate_limit.conf"
 TAG="# xui-port-rate-limit"
 PY_HELPER="$BASE_DIR/xui_rate_limit.py"
 LOG_FILE="$BASE_DIR/xui_rate_limit.log"
+VERSION_FILE="$BASE_DIR/.xui_version"
+SCRIPT_VERSION="5.2"
 SERVICE_FILE="/etc/systemd/system/xui-rate-limit.service"
 
 if [[ $EUID -ne 0 ]]; then
@@ -134,6 +136,7 @@ X-UI and SSR High-Performance Rate Limit Engine 5.1
 - Fast cached port discovery (eliminates /proc filesystem polling overhead)
 """
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -147,6 +150,7 @@ BASE = "/root/speex"
 CONFIG = os.path.join(BASE, "xui_rate_limit.conf")
 STATE = os.path.join(BASE, "xui_rate_limit_state.json")
 LOG_FILE = os.path.join(BASE, "xui_rate_limit.log")
+LOCK_FILE = os.path.join(BASE, ".xui_rate_limit.lock")
 POLL_INTERVAL = 10  # 10秒快速轮询，秒级限速响应
 
 
@@ -273,6 +277,7 @@ def discover_ports():
 
 
 _use_ipset = None
+_accounting_ready = False
 _synced_ports = set()
 
 
@@ -328,14 +333,19 @@ def init_accounting():
                 subprocess.run(["iptables", "-I", parent, "1", "-j", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def sync_accounting_ports(ports):
-    """极速增量同步端口监控"""
-    global _synced_ports
-    init_accounting()
+def sync_accounting_ports(ports, keep_ports=None):
+    """极速增量同步端口监控，并自动清理已失效的临时端口防止 ipset 与状态文件膨胀"""
+    global _synced_ports, _accounting_ready
+    if not _accounting_ready:
+        init_accounting()
+        _accounting_ready = True
 
     ports_set = set(str(p) for p in ports)
+    keep_set = ports_set | (set(str(p) for p in keep_ports) if keep_ports else set())
     new_ports = ports_set - _synced_ports
-    if not new_ports:
+    stale_ports = _synced_ports - keep_set
+
+    if not new_ports and not stale_ports:
         return
 
     if check_ipset_supported():
@@ -343,33 +353,47 @@ def sync_accounting_ports(ports):
         for p in new_ports:
             cmds.append(f"add XUI_PORTS_IN {p} -exist")
             cmds.append(f"add XUI_PORTS_OUT {p} -exist")
-        batch_input = "\n".join(cmds) + "\n"
-        subprocess.run(["ipset", "restore"], input=batch_input, text=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _synced_ports.update(new_ports)
-    else:
-        res_in = subprocess.run(["iptables", "-S", "XUI_LIMIT_IN"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        existing_in = set(re.findall(r'--dport (\d+)', res_in.stdout))
-        cmds = []
-        for p in new_ports:
-            if p not in existing_in:
-                cmds.append(f"-A XUI_LIMIT_IN -p tcp --dport {p}")
-                cmds.append(f"-A XUI_LIMIT_IN -p udp --dport {p}")
-                cmds.append(f"-A XUI_LIMIT_OUT -p tcp --sport {p}")
-                cmds.append(f"-A XUI_LIMIT_OUT -p udp --sport {p}")
+        for p in stale_ports:
+            cmds.append(f"del XUI_PORTS_IN {p} -exist")
+            cmds.append(f"del XUI_PORTS_OUT {p} -exist")
         if cmds:
-            batch_input = "*filter\n" + "\n".join(cmds) + "\nCOMMIT\n"
-            subprocess.run(["iptables-restore", "-n"], input=batch_input, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        _synced_ports.update(new_ports)
+            batch_input = "\n".join(cmds) + "\n"
+            res = subprocess.run(["ipset", "restore"], input=batch_input, text=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            if res.returncode == 0:
+                _synced_ports.update(new_ports)
+                _synced_ports.difference_update(stale_ports)
+            else:
+                _accounting_ready = False
+    else:
+        if new_ports:
+            res_in = subprocess.run(["iptables", "-S", "XUI_LIMIT_IN"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            existing_in = set(re.findall(r'--dport (\d+)', res_in.stdout))
+            cmds = []
+            for p in new_ports:
+                if p not in existing_in:
+                    cmds.append(f"-A XUI_LIMIT_IN -p tcp --dport {p}")
+                    cmds.append(f"-A XUI_LIMIT_IN -p udp --dport {p}")
+                    cmds.append(f"-A XUI_LIMIT_OUT -p tcp --sport {p}")
+                    cmds.append(f"-A XUI_LIMIT_OUT -p udp --sport {p}")
+            if cmds:
+                batch_input = "*filter\n" + "\n".join(cmds) + "\nCOMMIT\n"
+                subprocess.run(["iptables-restore", "-n"], input=batch_input, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _synced_ports.update(new_ports)
 
 
 def read_traffic_counters():
-    """读取所有端口累计字节数 (毫秒级响应，0 CPU 损耗)"""
+    """读取所有端口累计字节数；返回 (counters, ok)，任意读取异常时返回 (None, False) 防止误清零"""
+    global _accounting_ready
     counters = {}
     if check_ipset_supported():
         for set_name in ("XUI_PORTS_OUT", "XUI_PORTS_IN"):
             try:
-                res = subprocess.run(["ipset", "list", set_name], capture_output=True, text=True, timeout=3)
+                res = subprocess.run(["ipset", "list", set_name], capture_output=True, text=True, timeout=10)
+                if res.returncode != 0:
+                    log(f"读取 ipset 失败 ({set_name}, rc={res.returncode})，跳过本轮防止误判")
+                    _accounting_ready = False
+                    return None, False
                 in_members = False
                 for line in res.stdout.splitlines():
                     if line.startswith("Members:"):
@@ -383,22 +407,30 @@ def read_traffic_counters():
                         num_bytes = int(parts[4])
                         counters[port] = counters.get(port, 0) + num_bytes
             except Exception as e:
-                log(f"读取 ipset 计数异常 ({set_name}): {e}")
+                log(f"读取 ipset 计数异常 ({set_name}): {e}，跳过本轮防止误判")
+                return None, False
     else:
         for chain, pt_flag in (("XUI_LIMIT_IN", r'dpt:(\d+)'), ("XUI_LIMIT_OUT", r'spt:(\d+)')):
-            res = subprocess.run(["iptables", "-nvx", "-L", chain], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            for line in res.stdout.splitlines():
-                line = line.strip()
-                if not line or line.startswith("Chain") or line.startswith("pkts"):
-                    continue
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    num_bytes = int(parts[1])
-                    match_p = re.search(pt_flag, line)
-                    if match_p:
-                        port = match_p.group(1)
-                        counters[port] = counters.get(port, 0) + num_bytes
-    return counters
+            try:
+                res = subprocess.run(["iptables", "-nvx", "-L", chain], capture_output=True, text=True, timeout=10)
+                if res.returncode != 0:
+                    _accounting_ready = False
+                    return None, False
+                for line in res.stdout.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("Chain") or line.startswith("pkts"):
+                        continue
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        num_bytes = int(parts[1])
+                        match_p = re.search(pt_flag, line)
+                        if match_p:
+                            port = match_p.group(1)
+                            counters[port] = counters.get(port, 0) + num_bytes
+            except Exception as e:
+                log(f"读取 iptables 计数异常 ({chain}): {e}，跳过本轮防止误判")
+                return None, False
+    return counters, True
 
 
 def ensure_root_htb(dev):
@@ -450,22 +482,30 @@ def ensure_root_htb(dev):
         log(f"初始化 HTB 队列异常: {e}")
 
 
+def _port_class_id(port_num):
+    """为端口分配不与 1:1 (root) / 1:20 (default) 冲突的 HTB classid"""
+    if port_num == 1:
+        return "1:fffe"
+    if port_num == 32:
+        return "1:fffd"
+    return f"1:{port_num:x}"
+
+
 def apply_tc_limit(dev, port, rate_mbit):
     """
-    轻量平滑队列流控 (彻底终结 ksoftirqd 丢包软中断风暴):
+    轻量平滑队列流控 (彻底终结 ksoftirqd 丢包软中断风暴与 u32 800::fff 冲突):
     1. 采用 parent 1:1 标准子类，显式 quantum 1500，杜绝 RTAB 与量化溢出。
-    2. 采用 fq_codel 智能公平队列 (limit 500 flows 32 target 15ms)，动态管理排队延迟，彻底终结丢包和 TCP 重传风暴！
-    3. 修复 u32 过滤器 handle 语法 (使用根表 800::NodeHandle)，确保 IPv4 过滤 100% 生效注入内核。
-    4. 同步挂载 IPv6 flower 过滤器，实现 IPv4/IPv6 全栈平滑流控。
+    2. 采用 fq_codel 智能公平队列 (limit 500 flows 32 target 15ms)，控制排队时延。
+    3. IPv4/IPv6 统一优先使用 cls_flower（32 位无冲突 handle），彻底消除端口 >=4095 共享 800::fff 的冲突；
+       旧内核若不支持 flower，自动平滑回退 u32。
     """
     if not dev or not port:
         return
     ensure_root_htb(dev)
 
     port_num = int(port)
-    class_minor = f"{port_num:x}"
-    class_id = f"1:{class_minor}"
-    node_handle = f"800::{min(port_num, 0xFFF):x}"
+    class_id = _port_class_id(port_num)
+    u32_handle = f"800::{((port_num - 1) % 4094) + 1:x}"
 
     # 1. 在 parent 1:1 下挂载受限子类
     subprocess.run([
@@ -475,7 +515,7 @@ def apply_tc_limit(dev, port, rate_mbit):
         "burst", "32k", "cburst", "32k", "quantum", "1500"
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
-    # 2. 挂载 fq_codel 智能公平队列，控制时延，消除重传风暴；若内核缺少 fq_codel 则平滑使用 pfifo limit 500
+    # 2. 挂载 fq_codel 智能公平队列，若内核缺少 fq_codel 则回退 pfifo limit 500
     res_fq = subprocess.run([
         "tc", "qdisc", "replace", "dev", dev, "parent", class_id,
         "fq_codel", "limit", "500", "flows", "32", "target", "15ms", "interval", "100ms"
@@ -486,15 +526,29 @@ def apply_tc_limit(dev, port, rate_mbit):
             "pfifo", "limit", "500"
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
-    # 3. 使用正确的 u32 过滤器（根表 800::NodeHandle，100% 成功注入内核）
-    subprocess.run([
+    # 3. IPv4 流量分流：优先 flower（全端口 1-65535 零冲突），失败则回退 u32
+    res_v4_tcp = subprocess.run([
         "tc", "filter", "replace", "dev", dev, "protocol", "ip",
-        "parent", "1:0", "prio", "10", "handle", node_handle,
-        "u32", "match", "ip", "sport", str(port), "0xffff",
+        "parent", "1:0", "prio", "10", "handle", str(port_num),
+        "flower", "ip_proto", "tcp", "src_port", str(port),
         "flowid", class_id
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    if res_v4_tcp.returncode == 0:
+        subprocess.run([
+            "tc", "filter", "replace", "dev", dev, "protocol", "ip",
+            "parent", "1:0", "prio", "10", "handle", str(port_num + 65536),
+            "flower", "ip_proto", "udp", "src_port", str(port),
+            "flowid", class_id
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    else:
+        subprocess.run([
+            "tc", "filter", "replace", "dev", dev, "protocol", "ip",
+            "parent", "1:0", "prio", "11", "handle", u32_handle,
+            "u32", "match", "ip", "sport", str(port), "0xffff",
+            "flowid", class_id
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
-    # IPv6 流量分流 (若支持)
+    # 4. IPv6 流量分流 (若支持)
     subprocess.run([
         "tc", "filter", "replace", "dev", dev, "protocol", "ipv6",
         "parent", "1:0", "prio", "20", "handle", str(port_num),
@@ -515,13 +569,18 @@ def remove_tc_limit(dev, port):
         return
     try:
         port_num = int(port)
-        class_minor = f"{port_num:x}"
-        class_id = f"1:{class_minor}"
-        node_handle = f"800::{min(port_num, 0xFFF):x}"
+        class_id = _port_class_id(port_num)
+        u32_handle = f"800::{((port_num - 1) % 4094) + 1:x}"
 
-        # 删除 u32 IPv4 过滤器
+        # 删除 IPv4 flower 过滤器及回退 u32 过滤器
         subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ip",
-                        "parent", "1:0", "prio", "10", "handle", node_handle, "u32"],
+                        "parent", "1:0", "prio", "10", "handle", str(port_num), "flower"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ip",
+                        "parent", "1:0", "prio", "10", "handle", str(port_num + 65536), "flower"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ip",
+                        "parent", "1:0", "prio", "11", "handle", u32_handle, "u32"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         # 删除 IPv6 过滤器
         subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ipv6",
@@ -542,7 +601,7 @@ def save(state):
     fd, path = tempfile.mkstemp(prefix=".xui-rate-", dir=BASE)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(state, stream, indent=2, ensure_ascii=False)
+            json.dump(state, stream, separators=(",", ":"), ensure_ascii=False)
             stream.write("\n")
         os.chmod(path, 0o600)
         os.replace(path, STATE)
@@ -582,6 +641,22 @@ def get_monitored_ports(cfg):
 
 
 def check_and_update():
+    try:
+        lock_fp = open(LOCK_FILE, "w")
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    try:
+        _check_and_update_locked()
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            lock_fp.close()
+        except Exception:
+            pass
+
+
+def _check_and_update_locked():
     cfg = config()
     if not cfg["IFACE"]:
         return
@@ -600,42 +675,67 @@ def check_and_update():
             save(state)
             return
 
-    sync_accounting_ports(ports)
-    counters = read_traffic_counters()
+    active_dict = state.setdefault("active", {})
+    sync_accounting_ports(ports, keep_ports=active_dict.keys())
+    counters, ok = read_traffic_counters()
+    if not ok or counters is None:
+        return
+
     in_time_sched = is_in_time_schedule(cfg["time_schedule"])
 
     state["ports"] = ports
     state["iface"] = cfg["IFACE"]
-    state["version"] = 8
+    state["version"] = 9
+
+    last_dict = state.setdefault("last", {})
+    samples_dict = state.setdefault("samples", {})
+
+    # 仅保留当前监控中或仍在限速中的端口，彻底根治临时 UDP 端口导致 state.json 无限膨胀与 OOM
+    keep_keys = set(str(p) for p in ports) | set(active_dict.keys())
+    for k in list(last_dict.keys()):
+        if k not in keep_keys:
+            last_dict.pop(k, None)
+    for k in list(samples_dict.keys()):
+        if k not in keep_keys:
+            samples_dict.pop(k, None)
 
     for port in ports:
         key = str(port)
-        current_counter = counters.get(key, 0)
-        previous = state.get("last", {}).get(key)
-
-        if previous is None:
+        if key not in counters:
+            # 端口刚加入或未返回计数时保持原基线，绝不覆写为 0
             delta = 0
-        elif current_counter >= previous:
-            delta = current_counter - previous
         else:
-            delta = current_counter
+            current_counter = counters[key]
+            previous = last_dict.get(key)
 
-        state.setdefault("last", {})[key] = current_counter
+            if previous is None:
+                delta = 0
+            elif current_counter >= previous:
+                delta = current_counter - previous
+            else:
+                # 计数器回退（如 ipset 被重置）时重新对齐基线，防止历史累计被误算为瞬时暴涨
+                delta = 0
 
-        samples = state.setdefault("samples", {}).setdefault(key, [])
+            last_dict[key] = current_counter
+
+        samples = samples_dict.get(key, [])
         if delta > 0:
             samples.append([now, delta])
-        samples[:] = [s for s in samples if s[0] >= (now - cfg["window_sec"])]
+        samples = [s for s in samples if s[0] >= (now - cfg["window_sec"])]
+        if samples:
+            samples_dict[key] = samples
+        else:
+            samples_dict.pop(key, None)
         window_total = sum(s[1] for s in samples)
 
-        active = state.setdefault("active", {}).get(key)
+        active = active_dict.get(key)
 
         # 模式 1: 定时时段强制限速
         if cfg["time_schedule"] and cfg["time_mode"] == "1":
             if in_time_sched:
                 if not active or active.get("reason") != "schedule":
                     apply_tc_limit(cfg["IFACE"], port, cfg["limit_down"])
-                    state["active"][key] = {
+                    active_dict[key] = {
                         "started": now,
                         "until": 0,
                         "reason": "schedule",
@@ -646,8 +746,8 @@ def check_and_update():
             else:
                 if active and active.get("reason") == "schedule":
                     remove_tc_limit(cfg["IFACE"], port)
-                    state["active"].pop(key, None)
-                    state["samples"][key] = []
+                    active_dict.pop(key, None)
+                    samples_dict.pop(key, None)
                     log(f"[SCHEDULE-RESTORE] 端口 {key} 离开定时限速时段，已解除限速恢复全速")
 
         # 模式 2: 仅在时段内检测流量超额
@@ -657,14 +757,14 @@ def check_and_update():
         if active:
             if active.get("reason") != "schedule" and now >= active.get("until", 0):
                 remove_tc_limit(cfg["IFACE"], port)
-                state["active"].pop(key, None)
-                state["samples"][key] = []
+                active_dict.pop(key, None)
+                samples_dict.pop(key, None)
                 log(f"[RESTORE] 端口 {key} 限速期满，已解除限速恢复全速！")
         else:
             if cfg["auto_enabled"] and window_total >= cfg["threshold_bytes"]:
                 apply_tc_limit(cfg["IFACE"], port, cfg["limit_down"])
                 until_time = now + cfg["limit_sec"]
-                state["active"][key] = {
+                active_dict[key] = {
                     "started": now,
                     "until": until_time,
                     "trigger_bytes": window_total,
@@ -675,8 +775,20 @@ def check_and_update():
                 thresh_d = f"{cfg['threshold_mb']:.0f}" if cfg['threshold_mb'].is_integer() else f"{cfg['threshold_mb']:.1f}"
                 log(f"[LIMIT] 端口 {key} 流量达到 {format_bytes(window_total)} (阈值 {thresh_d} MB)，已限速至 {cfg['limit_down']} Mbps！恢复时间: {until_str}")
 
+    # 清理已不再监听但限速已到期的孤立 active 记录
+    ports_str_set = set(str(p) for p in ports)
+    for key in list(active_dict.keys()):
+        if key not in ports_str_set:
+            act = active_dict[key]
+            if act.get("reason") != "schedule" and now >= act.get("until", 0):
+                remove_tc_limit(cfg["IFACE"], key)
+                active_dict.pop(key, None)
+                samples_dict.pop(key, None)
+                last_dict.pop(key, None)
+                log(f"[RESTORE] 离线端口 {key} 限速期满，已清理残留规则")
+
     # 动态原生队列维护：若当前没有任何端口处于限速状态，安全卸载 root HTB，使网卡 100% 保持操作系统原生 0 开销状态！
-    if not state.get("active") and cfg.get("IFACE"):
+    if not active_dict and cfg.get("IFACE"):
         try:
             res = subprocess.run(["tc", "qdisc", "show", "dev", cfg["IFACE"]], capture_output=True, text=True, timeout=3)
             if "qdisc htb 1:" in res.stdout:
@@ -688,8 +800,22 @@ def check_and_update():
     save(state)
 
 
+def cleanup_orphan_temp_files():
+    """清理异常退出遗留的 .xui-rate-* 临时文件"""
+    try:
+        for name in os.listdir(BASE):
+            if name.startswith(".xui-rate-"):
+                try:
+                    os.unlink(os.path.join(BASE, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def daemon_loop():
-    log(f"5.1 双核免锁·ipset位图极静版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（CPU 0.00% 极静模式）")
+    cleanup_orphan_temp_files()
+    log(f"5.2 双核免锁·ipset位图稳健版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（防误清零 + 自动瘦身）")
     def sig_handler(signum, frame):
         log("守护进程安全退出...")
         sys.exit(0)
@@ -856,6 +982,7 @@ EOF
         new_cron+="${new_cron:+$'\n'}* * * * * pgrep -f '$PY_HELPER --daemon' >/dev/null || nohup python3 $PY_HELPER --daemon >> $LOG_FILE 2>&1 &"
         printf '%s\n' "$new_cron" | crontab -
     fi
+    echo "$SCRIPT_VERSION" > "$VERSION_FILE"
 }
 
 stop_daemon_service() {
@@ -1220,7 +1347,7 @@ stop_auto_policy() {
 emergency_reset() {
     echo "正在执行紧急降温，终止全部相关进程并重置全部网络规则..."
     hard_cleanup
-    rm -f "$CONFIG" "$BASE_DIR/xui_rate_limit_state.json" "$LOG_FILE"
+    rm -f "$CONFIG" "$BASE_DIR/xui_rate_limit_state.json" "$LOG_FILE" "$VERSION_FILE" "$BASE_DIR/.xui_rate_limit.lock" "$BASE_DIR"/.xui-rate-*
     echo "=================================================="
     echo " 紧急降温与重置成功！"
     echo " 系统 CPU 负载已降至 0%，所有网络队列锁已安全释放。"
@@ -1257,12 +1384,56 @@ run_diagnose() {
     echo "=== 诊断完成 ==="
 }
 
+auto_upgrade_existing() {
+    local force_mode="${1:-}"
+    # 同步最新主脚本到 /root/speex/xui_rate_limit.sh，确保开机恢复与后续调用一致
+    if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
+        local src_real dst_real
+        src_real="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+        dst_real="$(readlink -f "$BASE_DIR/xui_rate_limit.sh" 2>/dev/null || echo "$BASE_DIR/xui_rate_limit.sh")"
+        if [[ "$src_real" != "$dst_real" ]]; then
+            cp -f "${BASH_SOURCE[0]}" "$BASE_DIR/xui_rate_limit.sh" 2>/dev/null || true
+            chmod +x "$BASE_DIR/xui_rate_limit.sh" 2>/dev/null || true
+        fi
+    fi
+
+    # 始终顺手清理异常遗留的临时状态文件
+    rm -f "$BASE_DIR"/.xui-rate-* 2>/dev/null || true
+
+    local cur_ver=""
+    [[ -f "$VERSION_FILE" ]] && cur_ver="$(cat "$VERSION_FILE" 2>/dev/null || true)"
+
+    if [[ -f "$CONFIG" && ( "$cur_ver" != "$SCRIPT_VERSION" || "$force_mode" == "force" ) ]]; then
+        read_config
+        echo ">>> 检测到已安装旧版本 (${cur_ver:-5.0/5.1})，正在自动无缝升级至 ${SCRIPT_VERSION} 稳健版..."
+        # 清理旧版可能残留的 800::fff 冲突 tc 队列与膨胀的 state.json（保留全部用户配置与 ipset）
+        if [[ -n "${IFACE:-}" ]]; then
+            tc qdisc del dev "$IFACE" root 2>/dev/null || true
+            tc qdisc del dev "$IFACE" clsact 2>/dev/null || true
+        fi
+        rm -f "$BASE_DIR/xui_rate_limit_state.json" "$BASE_DIR/.xui_rate_limit.lock" 2>/dev/null || true
+
+        if [[ "${AUTO_ENABLED:-1}" == "1" ]]; then
+            start_daemon_service
+        else
+            echo "$SCRIPT_VERSION" > "$VERSION_FILE"
+        fi
+        echo ">>> [自动更新完成] 已升级至 ${SCRIPT_VERSION} 稳健版并重启后台守护进程（原有配置已完整保留）！"
+    elif [[ "$force_mode" == "force" ]]; then
+        echo "$SCRIPT_VERSION" > "$VERSION_FILE"
+        echo ">>> 未检测到已有配置，已就绪 ${SCRIPT_VERSION} 稳健版。"
+    fi
+}
+
 if [[ "${1:-}" == "--restore" ]]; then restore_rules; exit 0; fi
 if [[ "${1:-}" == "--check" ]]; then python3 "$PY_HELPER"; exit 0; fi
+if [[ "${1:-}" == "--update" ]]; then auto_upgrade_existing "force"; exit 0; fi
+
+auto_upgrade_existing
 
 while true; do
     echo
-    echo "====== x-ui / SSR 端口限速管理 5.1 (双核免锁·ipset位图极静版) ======"
+    echo "====== x-ui / SSR 端口限速管理 5.2 (双核免锁·ipset位图稳健版) ======"
     echo "1. 启用智能自动模式（推荐！支持上百个端口，0.00% CPU 极净稳定）"
     echo "2. 配置指定端口限速（手动输入指定端口，如 100,65500）"
     echo "3. 查看当前流量统计与全貌状态"
