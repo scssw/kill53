@@ -7,9 +7,20 @@ WHITELIST_FILE="/etc/ssh22_whitelist.list"
 APPLY_SCRIPT="/usr/local/sbin/ssh22-whitelist-apply"
 RESTORE_HOOK="/etc/network/if-pre-up.d/ssh22-whitelist"
 IPTABLES_RULES_FILE="/etc/iptables.up.rules"
-SSR_SERVER_SCRIPT="/usr/local/SSR-Bash-Python/server.sh"
+SSR_DIR="/usr/local/SSR-Bash-Python"
+SSR_SCRIPTS=(
+    "$SSR_DIR/server.sh"
+    "$SSR_DIR/user.sh"
+    "$SSR_DIR/servercheck.sh"
+    "$SSR_DIR/dev.sh"
+    "$SSR_DIR/iptables2.sh"
+    "$SSR_DIR/user/add.sh"
+    "$SSR_DIR/user/easyadd.sh"
+    "$SSR_DIR/user/edit.sh"
+)
 IPTABLES_BIN=""
 IPTABLES_SAVE_BIN=""
+IPTABLES_RESTORE_BIN=""
 
 need_root() {
     if [[ "${EUID}" -ne 0 ]]; then
@@ -41,27 +52,34 @@ has_append_rules_with_save() {
 }
 
 select_iptables_backend() {
-    local default_iptables default_save legacy_iptables legacy_save nft_iptables nft_save
+    local default_iptables default_save default_restore legacy_iptables legacy_save legacy_restore nft_iptables nft_save nft_restore
 
     default_iptables="$(cmd_path iptables)"
     default_save="$(cmd_path iptables-save)"
+    default_restore="$(cmd_path iptables-restore)"
     legacy_iptables="$(cmd_path iptables-legacy)"
     legacy_save="$(cmd_path iptables-legacy-save)"
+    legacy_restore="$(cmd_path iptables-legacy-restore)"
     nft_iptables="$(cmd_path iptables-nft)"
     nft_save="$(cmd_path iptables-nft-save)"
+    nft_restore="$(cmd_path iptables-nft-restore)"
 
     if chain_exists_with "$legacy_iptables"; then
         IPTABLES_BIN="$legacy_iptables"
         IPTABLES_SAVE_BIN="${legacy_save:-$default_save}"
+        IPTABLES_RESTORE_BIN="${legacy_restore:-$default_restore}"
     elif chain_exists_with "$nft_iptables"; then
         IPTABLES_BIN="$nft_iptables"
         IPTABLES_SAVE_BIN="${nft_save:-$default_save}"
+        IPTABLES_RESTORE_BIN="${nft_restore:-$default_restore}"
     elif has_append_rules_with_save "$legacy_save"; then
         IPTABLES_BIN="${legacy_iptables:-$default_iptables}"
         IPTABLES_SAVE_BIN="${legacy_save:-$default_save}"
+        IPTABLES_RESTORE_BIN="${legacy_restore:-$default_restore}"
     else
         IPTABLES_BIN="$default_iptables"
         IPTABLES_SAVE_BIN="$default_save"
+        IPTABLES_RESTORE_BIN="$default_restore"
     fi
 
     if [[ -z "$IPTABLES_BIN" || -z "$IPTABLES_SAVE_BIN" ]]; then
@@ -219,31 +237,61 @@ EOF
     install_ssr_restore_hook
 }
 
-install_ssr_restore_hook() {
-    [[ -f "$SSR_SERVER_SCRIPT" && -w "$SSR_SERVER_SCRIPT" ]] || return 0
-    grep -q "$APPLY_SCRIPT" "$SSR_SERVER_SCRIPT" && return 0
+patch_one_ssr_script() {
+    local script_path="$1"
+    [[ -f "$script_path" && -w "$script_path" ]] || return 0
+    grep -Eq '^[[:space:]]*iptables-restore[[:space:]]*<[[:space:]]*/etc/iptables\.up\.rules[[:space:]]*$' "$script_path" || return 0
 
-    cp -a "$SSR_SERVER_SCRIPT" "${SSR_SERVER_SCRIPT}.bak.$(date +%Y%m%d%H%M%S)"
-    local tmp_file
+    local tmp_file rc=0
     tmp_file="$(mktemp)"
-    awk -v hook="[ -x \"$APPLY_SCRIPT\" ] && \"$APPLY_SCRIPT\"" '
-        /^\[\[ \$serverc == 1 \]\]/ || /if \[\[ \$serverc == 1 \]\];then/ { direct = 1 }
-        /^\[\[ \$serverc == 3 \]\]/ || /if \[\[ \$serverc == 3 \]\];then/ { direct = 1 }
-        /if \[\[ \$serverc == 9 \]\];then/ { startup = 1; direct = 0 }
-        /if \[\[ \$serverc == 10 \]\];then/ { startup = 0; direct = 0 }
-        /if \[\[ \$serverc == [0-9]+ \]\];then/ && $0 !~ /serverc == (1|3|9|10)/ { direct = 0 }
+    awk -v apply_script="$APPLY_SCRIPT" '
         {
-            print
-            if ($0 ~ /^[[:space:]]*iptables-restore < \/etc\/iptables\.up\.rules[[:space:]]*$/ && (direct || startup)) {
-                print hook
-            }
+            lines[NR] = $0
         }
-    ' "$SSR_SERVER_SCRIPT" > "$tmp_file"
-    cp "$tmp_file" "$SSR_SERVER_SCRIPT"
+        END {
+            changed = 0
+            for (i = 1; i <= NR; i++) {
+                line = lines[i]
+                print line
+                if (line ~ /^[[:space:]]*iptables-restore[[:space:]]*<[[:space:]]*\/etc\/iptables\.up\.rules[[:space:]]*$/) {
+                    next_line = (i < NR) ? lines[i + 1] : ""
+                    if (index(next_line, apply_script) == 0) {
+                        indent = ""
+                        if (match(line, /^[[:space:]]*/)) {
+                            indent = substr(line, RSTART, RLENGTH)
+                        }
+                        print indent "[ -x " apply_script " ] && " apply_script
+                        changed = 1
+                    }
+                }
+            }
+            if (!changed) exit 10
+        }
+    ' "$script_path" > "$tmp_file" || rc=$?
+    if [[ "$rc" -eq 10 ]]; then
+        rm -f "$tmp_file"
+        return 0
+    elif [[ "$rc" -ne 0 ]]; then
+        rm -f "$tmp_file"
+        return 0
+    fi
+
+    if bash -n "$tmp_file" >/dev/null 2>&1; then
+        cp -a "$script_path" "${script_path}.bak.$(date +%Y%m%d%H%M%S)"
+        cp "$tmp_file" "$script_path"
+    fi
     rm -f "$tmp_file"
 }
 
+install_ssr_restore_hook() {
+    local script_path
+    for script_path in "${SSR_SCRIPTS[@]}"; do
+        patch_one_ssr_script "$script_path"
+    done
+}
+
 sync_iptables_rules_file() {
+    local mode="${1:-whitelist}"
     local tmp_file backup_file
 
     if [[ ! -e "$IPTABLES_RULES_FILE" ]]; then
@@ -251,39 +299,114 @@ sync_iptables_rules_file() {
     fi
 
     # Never replace the whole SSR rules file with iptables-save output: it may
-    # contain persistent rules which are not currently loaded. Add only the
-    # SSH allow rule, keeping every other line intact.
-    if grep -Eq '^-A INPUT .*--dport 22.*-j ACCEPT([[:space:]]|$)' "$IPTABLES_RULES_FILE"; then
-        echo "$IPTABLES_RULES_FILE 已有 TCP/22 放行规则，未改动其他规则。"
-        return 0
-    fi
-
+    # contain persistent rules which are not currently loaded. Surgically sync
+    # only the SSH22_WHITELIST chain (and TCP/22 allow rule), keeping every
+    # other rule intact.
     tmp_file="$(mktemp "${IPTABLES_RULES_FILE}.tmp.XXXXXX")"
-    backup_file="${IPTABLES_RULES_FILE}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -a "$IPTABLES_RULES_FILE" "$backup_file"
-    if awk '
-        BEGIN { in_filter = 0; inserted = 0 }
-        /^\*filter[[:space:]]*$/ { in_filter = 1; print; next }
-        /^\*/ && $0 !~ /^\*filter[[:space:]]*$/ { in_filter = 0 }
-        in_filter && !inserted && /^-A INPUT[[:space:]]/ {
-            print "-A INPUT -p tcp --dport 22 -j ACCEPT"
-            inserted = 1
+    if awk -v mode="$mode" -v chain="$CHAIN" -v port="$PORT" -v wf="$WHITELIST_FILE" '
+        BEGIN {
+            in_filter = 0
+            has_chain_decl = 0
+            has_jump = 0
+            has_accept22 = 0
+            n_items = 0
+            if (mode == "whitelist" && wf != "") {
+                while ((getline wline < wf) > 0) {
+                    sub(/#.*/, "", wline)
+                    gsub(/[[:space:]]+/, "", wline)
+                    if (wline != "") {
+                        if (index(wline, "/") == 0) {
+                            wline = wline "/32"
+                        }
+                        items[++n_items] = wline
+                    }
+                }
+                close(wf)
+            }
         }
-        in_filter && !inserted && /^COMMIT[[:space:]]*$/ {
-            print "-A INPUT -p tcp --dport 22 -j ACCEPT"
-            inserted = 1
+        function emit_chain_rules(    i) {
+            print "-A " chain " -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+            for (i = 1; i <= n_items; i++) {
+                print "-A " chain " -s " items[i] " -j ACCEPT"
+            }
+            print "-A " chain " -j DROP"
+        }
+        /^\*filter[[:space:]]*$/ {
+            in_filter = 1
+            print
+            next
+        }
+        /^\*/ && $0 !~ /^\*filter[[:space:]]*$/ {
+            in_filter = 0
+            print
+            next
+        }
+        !in_filter {
+            print
+            next
+        }
+        # Strip existing SSH22_WHITELIST chain declaration, jumps, and rules
+        $0 ~ ("^:" chain "[[:space:]]") { next }
+        $1 == "-A" && $2 == chain { next }
+        $1 == "-A" && $2 == "INPUT" && $0 ~ ("(^|[[:space:]])-j[[:space:]]+" chain "([[:space:]]|$)") { next }
+        $1 == "-A" && $2 == "INPUT" && $0 ~ ("--dport[[:space:]]+" port "([[:space:]]|$)") && $0 ~ /(^|[[:space:]])-j[[:space:]]+ACCEPT([[:space:]]|$)/ {
+            has_accept22 = 1
+        }
+        # Before the first rule in *filter, emit :SSH22_WHITELIST declaration if whitelist mode
+        mode == "whitelist" && !has_chain_decl && /^-/ {
+            print ":" chain " - [0:0]"
+            has_chain_decl = 1
+        }
+        # Before the first -A INPUT rule, emit the jump to SSH22_WHITELIST
+        mode == "whitelist" && !has_jump && /^-A INPUT[[:space:]]/ {
+            print "-A INPUT -p tcp -m tcp --dport " port " -j " chain
+            has_jump = 1
+        }
+        /^COMMIT[[:space:]]*$/ {
+            if (mode == "whitelist") {
+                if (!has_chain_decl) {
+                    print ":" chain " - [0:0]"
+                    has_chain_decl = 1
+                }
+                if (!has_jump) {
+                    print "-A INPUT -p tcp -m tcp --dport " port " -j " chain
+                    has_jump = 1
+                }
+                emit_chain_rules()
+            } else if (!has_accept22) {
+                print "-A INPUT -p tcp --dport " port " -j ACCEPT"
+                has_accept22 = 1
+            }
+            print
+            in_filter = 0
+            next
         }
         { print }
-        END { if (!inserted) exit 2 }
     ' "$IPTABLES_RULES_FILE" > "$tmp_file"; then
+        if cmp -s "$IPTABLES_RULES_FILE" "$tmp_file"; then
+            rm -f "$tmp_file"
+            echo "$IPTABLES_RULES_FILE 中的白名单规则已是最新，无需更新。"
+            return 0
+        fi
+        if [[ -n "$IPTABLES_RESTORE_BIN" ]] && ! "$IPTABLES_RESTORE_BIN" --test < "$tmp_file" >/dev/null 2>&1; then
+            rm -f "$tmp_file"
+            echo "警告：生成的 $IPTABLES_RULES_FILE 未通过 iptables-restore --test 校验；原文件保持不变。"
+            return 0
+        fi
+        backup_file="${IPTABLES_RULES_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+        cp -a "$IPTABLES_RULES_FILE" "$backup_file"
         chmod --reference="$IPTABLES_RULES_FILE" "$tmp_file" 2>/dev/null || chmod 600 "$tmp_file"
         chown --reference="$IPTABLES_RULES_FILE" "$tmp_file" 2>/dev/null || true
         mv "$tmp_file" "$IPTABLES_RULES_FILE"
-        echo "已仅向 $IPTABLES_RULES_FILE 的 filter/INPUT 增补 TCP/22 放行规则。"
-        echo "原文件备份为：$backup_file"
+        if [[ "$mode" == "whitelist" ]]; then
+            echo "已同步 $CHAIN 规则到：$IPTABLES_RULES_FILE（其他 SSR/系统规则保持不变）"
+        else
+            echo "已从 $IPTABLES_RULES_FILE 移除 $CHAIN 并确保 TCP/$PORT 放行。"
+        fi
+        echo "旧规则备份为：$backup_file"
     else
         rm -f "$tmp_file"
-        echo "警告：未能在 $IPTABLES_RULES_FILE 的 filter 表中安全添加 TCP/22；原文件保持不变。"
+        echo "警告：同步 $IPTABLES_RULES_FILE 失败，原文件保持不变。"
     fi
 }
 
@@ -316,7 +439,7 @@ persist_whitelist() {
     echo "已持久化白名单到：$WHITELIST_FILE"
     echo "已安装独立开机恢复钩子：$RESTORE_HOOK"
     echo "当前使用 iptables 后端：$IPTABLES_BIN"
-    sync_iptables_rules_file
+    sync_iptables_rules_file whitelist
 }
 
 read_batch_items() {
@@ -469,7 +592,7 @@ restore_open() {
 
     rm -f "$WHITELIST_FILE" "$RESTORE_HOOK" "$APPLY_SCRIPT"
     echo "已恢复：22 端口不再使用白名单限制。"
-    sync_iptables_rules_file
+    sync_iptables_rules_file open
     echo "已删除本脚本的持久化文件。"
 }
 
