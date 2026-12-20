@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# x-ui / SSR 端口限速与流量管理面板 5.2 (双核免锁·ipset位图稳健版)
+# x-ui / SSR 端口限速与流量管理面板 5.3 (双核免锁·ipset位图自愈稳健版)
 # 彻底终结 300+ 端口下系统空载/低载时 ksoftirqd 占满 30%~50% CPU 的世纪难题：
 # 1. 彻底淘汰 1000+ 条 iptables 规则的线性遍历！改用内核级 ipset bitmap:port O(1) 哈希位图
 # 2. 无论监控 10 个端口还是 1000 个端口，全系统仅需 2 条 iptables 规则，单周期纳秒级命中！
@@ -15,7 +15,7 @@ TAG="# xui-port-rate-limit"
 PY_HELPER="$BASE_DIR/xui_rate_limit.py"
 LOG_FILE="$BASE_DIR/xui_rate_limit.log"
 VERSION_FILE="$BASE_DIR/.xui_version"
-SCRIPT_VERSION="5.2"
+SCRIPT_VERSION="5.3"
 SERVICE_FILE="/etc/systemd/system/xui-rate-limit.service"
 
 if [[ $EUID -ne 0 ]]; then
@@ -278,6 +278,7 @@ def discover_ports():
 
 _use_ipset = None
 _accounting_ready = False
+_last_hook_check = 0
 _synced_ports = set()
 
 
@@ -333,12 +334,42 @@ def init_accounting():
                 subprocess.run(["iptables", "-I", parent, "1", "-j", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def ensure_iptables_hooks(force=False):
+    """每 60 秒轻量巡检一次 iptables/ip6tables 挂载规则，防止外部防火墙/安全脚本重载清空后流量归零"""
+    global _last_hook_check
+    now = time.time()
+    if not force and (now - _last_hook_check) < 60:
+        return
+    _last_hook_check = now
+
+    if check_ipset_supported():
+        for ipt in ("iptables", "ip6tables"):
+            for parent, set_name, flag in (("INPUT", "XUI_PORTS_IN", "dst"), ("OUTPUT", "XUI_PORTS_OUT", "src")):
+                check = subprocess.run([ipt, "-C", parent, "-m", "set", "--match-set", set_name, flag, "-j", "ACCEPT"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if check.returncode != 0:
+                    res = subprocess.run([ipt, "-I", parent, "1", "-m", "set", "--match-set", set_name, flag, "-j", "ACCEPT"],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if res.returncode == 0 and not force:
+                        log(f"[SELF-HEAL] 检测到 {ipt} {parent} 统计规则被外部清空，已自动补回！")
+    else:
+        for chain, parent in (("XUI_LIMIT_IN", "INPUT"), ("XUI_LIMIT_OUT", "OUTPUT")):
+            check = subprocess.run(["iptables", "-C", parent, "-j", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if check.returncode != 0:
+                res = subprocess.run(["iptables", "-I", parent, "1", "-j", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if res.returncode == 0 and not force:
+                    log(f"[SELF-HEAL] 检测到 iptables {parent} -> {chain} 规则丢失，已自动补回！")
+
+
 def sync_accounting_ports(ports, keep_ports=None):
-    """极速增量同步端口监控，并自动清理已失效的临时端口防止 ipset 与状态文件膨胀"""
+    """极速增量同步端口监控，每 60 秒自愈巡检挂载规则，并自动清理已失效的临时端口"""
     global _synced_ports, _accounting_ready
     if not _accounting_ready:
         init_accounting()
         _accounting_ready = True
+        ensure_iptables_hooks(force=True)
+    else:
+        ensure_iptables_hooks(force=False)
 
     ports_set = set(str(p) for p in ports)
     keep_set = ports_set | (set(str(p) for p in keep_ports) if keep_ports else set())
@@ -815,7 +846,7 @@ def cleanup_orphan_temp_files():
 
 def daemon_loop():
     cleanup_orphan_temp_files()
-    log(f"5.2 双核免锁·ipset位图稳健版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（防误清零 + 自动瘦身）")
+    log(f"5.3 双核免锁·ipset位图自愈稳健版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（防误清零 + 自动瘦身 + 规则自愈）")
     def sig_handler(signum, frame):
         log("守护进程安全退出...")
         sys.exit(0)
@@ -1433,7 +1464,7 @@ auto_upgrade_existing
 
 while true; do
     echo
-    echo "====== x-ui / SSR 端口限速管理 5.2 (双核免锁·ipset位图稳健版) ======"
+    echo "====== x-ui / SSR 端口限速管理 5.3 (双核免锁·ipset位图自愈稳健版) ======"
     echo "1. 启用智能自动模式（推荐！支持上百个端口，0.00% CPU 极净稳定）"
     echo "2. 配置指定端口限速（手动输入指定端口，如 100,65500）"
     echo "3. 查看当前流量统计与全貌状态"
