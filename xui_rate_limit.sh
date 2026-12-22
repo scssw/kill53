@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# x-ui / SSR 端口限速与流量管理面板 5.3 (双核免锁·ipset位图自愈稳健版)
+# x-ui / SSR 端口限速与流量管理面板 5.4 (双核免锁·ipset位图自愈稳健版)
 # 彻底终结 300+ 端口下系统空载/低载时 ksoftirqd 占满 30%~50% CPU 的世纪难题：
 # 1. 彻底淘汰 1000+ 条 iptables 规则的线性遍历！改用内核级 ipset bitmap:port O(1) 哈希位图
 # 2. 无论监控 10 个端口还是 1000 个端口，全系统仅需 2 条 iptables 规则，单周期纳秒级命中！
@@ -15,7 +15,7 @@ TAG="# xui-port-rate-limit"
 PY_HELPER="$BASE_DIR/xui_rate_limit.py"
 LOG_FILE="$BASE_DIR/xui_rate_limit.log"
 VERSION_FILE="$BASE_DIR/.xui_version"
-SCRIPT_VERSION="5.3"
+SCRIPT_VERSION="5.4"
 SERVICE_FILE="/etc/systemd/system/xui-rate-limit.service"
 
 if [[ $EUID -ne 0 ]]; then
@@ -247,7 +247,11 @@ def discover_ports():
     except Exception:
         return []
 
-    proxy_kw = ("xray", "x-ui", "3x-ui", "v2ray", "sing-box", "ssserver", "ss-server", "v2bx", "python", "docker-proxy")
+    proxy_kw = (
+        "xray", "x-ui", "3x-ui", "s-ui", "sui", "h-ui", "v2ray", "sing-box",
+        "ssserver", "ss-server", "v2bx", "python", "docker-proxy",
+        "tsubasa", "hysteria", "tuic", "anytls",
+    )
 
     for line in res.stdout.splitlines():
         fields = line.split()
@@ -846,7 +850,7 @@ def cleanup_orphan_temp_files():
 
 def daemon_loop():
     cleanup_orphan_temp_files()
-    log(f"5.3 双核免锁·ipset位图自愈稳健版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（防误清零 + 自动瘦身 + 规则自愈）")
+    log(f"5.4 双核免锁·ipset位图自愈稳健版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（防误清零 + 自动瘦身 + 规则自愈）")
     def sig_handler(signum, frame):
         log("守护进程安全退出...")
         sys.exit(0)
@@ -1464,7 +1468,7 @@ auto_upgrade_existing
 
 while true; do
     echo
-    echo "====== x-ui / SSR 端口限速管理 5.3 (双核免锁·ipset位图自愈稳健版) ======"
+    echo "====== x-ui / SSR 端口限速管理 5.4 (双核免锁·ipset位图自愈稳健版) ======"
     echo "1. 启用智能自动模式（推荐！支持上百个端口，0.00% CPU 极净稳定）"
     echo "2. 配置指定端口限速（手动输入指定端口，如 100,65500）"
     echo "3. 查看当前流量统计与全貌状态"
