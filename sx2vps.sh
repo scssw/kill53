@@ -13,6 +13,8 @@ cat > "$tmp" <<'__SX_SSR2VPS_PYTHON__'
 #!/usr/bin/env python3
 """Bind a ShadowsocksR mudbjson master to a traffic-only replica."""
 import base64
+from contextlib import contextmanager
+import fcntl
 import getpass
 import hashlib
 import ipaddress
@@ -38,6 +40,20 @@ NIGHT_UNIT = '/etc/systemd/system/ssr2vps-traffic.service'
 SYNC_TIMER_UNIT = '/etc/systemd/system/ssr2vps-sync.timer'
 WATCH_TIMER_UNIT = '/etc/systemd/system/ssr2vps-watch.timer'
 WATCH_STATE = STATE / 'watch-signature'
+MASTER_TRAFFIC_STATE = STATE / 'master-traffic.json'
+PEER_BIN_STATE = STATE / 'peer-bin.sha256'
+
+
+@contextmanager
+def state_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE / '.lock'
+    with open(lock_path, 'w') as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def atomic_write(path, data, mode=0o600):
@@ -107,32 +123,98 @@ def peer_status():
 def apply_peer_unbind():
     disable_units()
     CONFIG.unlink(missing_ok=True)
-    for p in (STATE / 'ledger.json', STATE / 'watch-signature'):
+    for p in (STATE / 'ledger.json', WATCH_STATE, MASTER_TRAFFIC_STATE, PEER_BIN_STATE):
         p.unlink(missing_ok=True)
 
 
-def stop_ssr():
-    for cmd in (
-        ['systemctl', 'stop', 'ssr-bash-python.service'],
-        ['service', 'ssr-bash-python', 'stop'],
-        ['/etc/init.d/ssr-bash-python', 'stop'],
-    ):
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if res.returncode == 0:
-                time.sleep(1)
-                return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if Path('/usr/local/shadowsocksr/stop.sh').is_file():
-        subprocess.run(['bash', '/usr/local/shadowsocksr/stop.sh'], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1)
-        return True
+def ssr_pids():
+    pids = []
+    my_pid = os.getpid()
+    try:
+        for name in os.listdir('/proc'):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == my_pid:
+                continue
+            try:
+                raw = Path('/proc/%d/cmdline' % pid).read_bytes()
+            except OSError:
+                continue
+            parts = [p.decode('utf-8', 'ignore') for p in raw.split(b'\0') if p]
+            if not parts:
+                continue
+            exe = os.path.basename(parts[0]).lower()
+            cmd = ' '.join(parts)
+            if 'python' in exe and 'server.py' in cmd:
+                pids.append(pid)
+    except OSError:
+        pass
+    return pids
+
+
+def is_native_systemd_ssr():
+    for p in ('/etc/systemd/system/ssr-bash-python.service',
+              '/lib/systemd/system/ssr-bash-python.service',
+              '/usr/lib/systemd/system/ssr-bash-python.service'):
+        if Path(p).is_file():
+            return True
     return False
 
 
+def sync_ssr_iptables():
+    helper = Path('/usr/local/SSR-Bash-Python/ssr_helper.sh')
+    if helper.is_file():
+        subprocess.run(
+            ['bash', '-c', 'source /usr/local/SSR-Bash-Python/ssr_helper.sh && ssr_sync_iptables_ports'],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+
+def stop_ssr():
+    if is_native_systemd_ssr():
+        subprocess.run(['systemctl', 'stop', 'ssr-bash-python.service'], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if Path('/usr/local/shadowsocksr/stop.sh').is_file():
+        subprocess.run(['bash', '/usr/local/shadowsocksr/stop.sh'], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(15):
+        if not ssr_pids():
+            return True
+        time.sleep(0.2)
+    for pid in ssr_pids():
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    for _ in range(25):
+        if not ssr_pids():
+            return True
+        time.sleep(0.2)
+    for pid in ssr_pids():
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    time.sleep(0.5)
+    return not ssr_pids()
+
+
 def start_ssr():
+    sync_ssr_iptables()
+    if is_native_systemd_ssr():
+        res = subprocess.run(['systemctl', 'start', 'ssr-bash-python.service'], check=False,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0:
+            time.sleep(0.5)
+            if ssr_pids():
+                return True
+    if Path('/usr/local/shadowsocksr/logrun.sh').is_file():
+        subprocess.run(['bash', '/usr/local/shadowsocksr/logrun.sh'], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+        if ssr_pids():
+            return True
     for cmd in (
         ['systemctl', 'start', 'ssr-bash-python.service'],
         ['service', 'ssr-bash-python', 'start'],
@@ -144,11 +226,19 @@ def start_ssr():
                 return True
         except (OSError, subprocess.SubprocessError):
             pass
-    if Path('/usr/local/shadowsocksr/logrun.sh').is_file():
-        subprocess.run(['bash', '/usr/local/shadowsocksr/logrun.sh'], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
     return False
+
+
+def reload_ssr():
+    helper = Path('/usr/local/SSR-Bash-Python/ssr_helper.sh')
+    if helper.is_file():
+        res = subprocess.run(
+            ['bash', '-c', 'source /usr/local/SSR-Bash-Python/ssr_helper.sh && ssr_reload_or_start'],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        if res.returncode == 0:
+            return True
+    return restart_ssr()
 
 
 def restart_ssr():
@@ -160,28 +250,41 @@ def reset_traffic():
     if not MUD.is_file():
         return
     try:
+        stop_ssr()
         data = rows(MUD.read_text())
         for item in data:
             item['u'] = 0
             item['d'] = 0
         write_json(MUD, data)
-        restart_ssr()
+        start_ssr()
         print('副机 SSR 流量已重置为 0。')
     except Exception as e:
         print('重置副机 SSR 流量失败：%s' % e, file=sys.stderr)
 
 
-def sync_bin_to_peer(peer):
+def sync_bin_to_peer(peer, force=False):
+    bin_path = Path(BIN)
+    if not bin_path.is_file():
+        return
+    raw = bin_path.read_bytes()
+    tag = peer + ':' + hashlib.sha256(raw).hexdigest()
+    if not force:
+        try:
+            if PEER_BIN_STATE.read_text().strip() == tag:
+                return
+        except OSError:
+            pass
+    cmd = 'cat > {0}.tmp && chmod 0755 {0}.tmp && mv -f {0}.tmp {0}'.format(BIN)
     try:
-        bin_path = Path(BIN)
-        if bin_path.is_file():
-            ssh(peer, 'cat > ' + BIN + ' && chmod 0755 ' + BIN, stdin=bin_path.read_bytes())
+        ssh(peer, cmd, stdin=raw)
+        atomic_write(PEER_BIN_STATE, (tag + '\n').encode())
     except Exception:
-        pass
+        if force:
+            raise
 
 
 def reset_peer_traffic(peer):
-    sync_bin_to_peer(peer)
+    sync_bin_to_peer(peer, force=False)
     try:
         ssh(peer, BIN + ' reset-traffic')
         return
@@ -233,6 +336,7 @@ def enforce_limits(data):
             changed = True
     if changed:
         write_json(MUD, data)
+    return changed
 
 
 def ssh(target, command, stdin=None):
@@ -270,91 +374,196 @@ def connect_peer(peer):
     return int(port)
 
 
-def ssr_config_signature(mud_raw, time_raw):
+def ssr_mud_signature(data):
     """仅对用户配置属性进行哈希，忽略易变流量计数器 (u, d)"""
+    stable = []
+    for row in data:
+        if isinstance(row, dict):
+            stable.append({k: v for k, v in row.items() if k not in ('u', 'd')})
+        else:
+            stable.append(row)
+    encoded = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def ssr_config_signature(mud_raw, time_raw):
+    """仅对用户配置属性与到期时间表进行哈希，忽略易变流量计数器 (u, d)"""
     try:
-        data = rows(mud_raw)
-        stable = []
-        for row in data:
-            if isinstance(row, dict):
-                stable.append({k: v for k, v in row.items() if k not in ('u', 'd')})
-            else:
-                stable.append(row)
-        encoded_mud = json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+        mud_sig = ssr_mud_signature(rows(mud_raw)).encode()
     except Exception:
-        encoded_mud = mud_raw if isinstance(mud_raw, bytes) else str(mud_raw).encode()
+        mud_sig = mud_raw if isinstance(mud_raw, bytes) else str(mud_raw).encode()
     time_bytes = time_raw if isinstance(time_raw, bytes) else str(time_raw).encode()
-    return hashlib.sha256(encoded_mud + b'\0' + time_bytes).hexdigest()
+    return hashlib.sha256(mud_sig + b'\0' + time_bytes).hexdigest()
 
 
-def push():
+def load_master_traffic():
+    try:
+        data = json.loads(MASTER_TRAFFIC_STATE.read_text())
+        if isinstance(data, dict):
+            return data
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    return {}
+
+
+def save_master_traffic(master_rows):
+    snapshot_map = {}
+    for r in master_rows:
+        k = user_key(r)
+        if not k:
+            continue
+        snapshot_map[k] = {
+            'u': max(0, int(r.get('u', 0) or 0)),
+            'd': max(0, int(r.get('d', 0) or 0)),
+        }
+    write_json(MASTER_TRAFFIC_STATE, snapshot_map)
+
+
+def detect_master_traffic_resets(master_rows):
+    prev = load_master_traffic()
+    if not prev:
+        return []
+    reset_users = []
+    for r in master_rows:
+        k = user_key(r)
+        if not k or k not in prev:
+            continue
+        curr_u = max(0, int(r.get('u', 0) or 0))
+        curr_d = max(0, int(r.get('d', 0) or 0))
+        prev_u = max(0, int(prev[k].get('u', 0) or 0))
+        prev_d = max(0, int(prev[k].get('d', 0) or 0))
+        if (prev_u > 0 and curr_u < prev_u) or (prev_d > 0 and curr_d < prev_d):
+            reset_users.append(k)
+    return reset_users
+
+
+def _push(reset_users=None, force_restart=False):
     c = config()
     if c.get('role') != 'master':
         raise RuntimeError('当前未设为主机')
-    if not MUD.is_file() or not TIME.is_file():
-        raise RuntimeError('找不到 mudb.json 或 timelimit.db，请检查安装路径')
+    if not MUD.is_file():
+        raise RuntimeError('找不到 mudb.json，请检查安装路径')
     # Validate the database before sending it.
     master_rows = rows(MUD.read_text())
-    enforce_limits(master_rows)
+    if enforce_limits(master_rows):
+        reload_ssr()
     mud_raw = MUD.read_text()
-    time_bytes = TIME.read_bytes()
-    payload = {'mudb': mud_raw, 'timelimit_b64': base64.b64encode(time_bytes).decode()}
+    master_rows = rows(mud_raw)
+    time_bytes = TIME.read_bytes() if TIME.is_file() else b''
+    reset_list = sorted(set(reset_users or []) | set(detect_master_traffic_resets(master_rows)))
+    payload = {
+        'mudb': mud_raw,
+        'timelimit_b64': base64.b64encode(time_bytes).decode(),
+        'reset_users': reset_list,
+        'force_restart': bool(force_restart),
+    }
     sync_bin_to_peer(c['peer'])
     ssh(c['peer'], BIN + ' apply-config', json.dumps(payload).encode())
     digest = ssr_config_signature(mud_raw, time_bytes)
     atomic_write(WATCH_STATE, (digest + '\n').encode())
+    save_master_traffic(master_rows)
 
-    # 新建用户基准线初始化为 0，防止首次在副机跑出的流量被当成历史遗留流量吞掉
+    # 新建用户或已清空流量的用户基准线初始化为 0，同时清理已删除用户的陈旧记账
     ledger_path = STATE / 'ledger.json'
     try:
         ledger = json.loads(ledger_path.read_text())
     except (FileNotFoundError, ValueError):
         ledger = {}
+    valid_keys = set()
     ledger_changed = False
+    reset_set = set(reset_list)
     for r in master_rows:
         k = user_key(r)
-        if k and k not in ledger:
+        if not k:
+            continue
+        valid_keys.add(k)
+        if k not in ledger or k in reset_set:
             ledger[k] = {'u': 0, 'd': 0}
             ledger_changed = True
+    for stale in [k for k in list(ledger.keys()) if k not in valid_keys]:
+        del ledger[stale]
+        ledger_changed = True
     if ledger_changed:
         write_json(ledger_path, ledger)
 
     print('主机用户配置和到期数据已同步到副机。')
 
 
+def push(reset_users=None, force_restart=False):
+    with state_lock():
+        _push(reset_users=reset_users, force_restart=force_restart)
+
+
 def watch_check():
-    if config().get('role') != 'master':
-        return
-    if not MUD.is_file() or not TIME.is_file():
-        return
-    mud_raw = MUD.read_text()
-    time_bytes = TIME.read_bytes()
-    digest = ssr_config_signature(mud_raw, time_bytes)
-    try:
-        previous = WATCH_STATE.read_text().strip()
-    except FileNotFoundError:
-        previous = ''
-    if digest != previous:
-        push()
-        atomic_write(WATCH_STATE, (digest + '\n').encode())
+    with state_lock():
+        if config().get('role') != 'master':
+            return
+        if not MUD.is_file():
+            return
+        for _ in range(3):
+            mud_raw = MUD.read_text()
+            time_bytes = TIME.read_bytes() if TIME.is_file() else b''
+            digest = ssr_config_signature(mud_raw, time_bytes)
+            try:
+                previous = WATCH_STATE.read_text().strip()
+            except FileNotFoundError:
+                previous = ''
+            master_rows = rows(mud_raw)
+            reset_users = detect_master_traffic_resets(master_rows)
+            if digest == previous and not reset_users:
+                save_master_traffic(master_rows)
+                return
+            # 短暂防抖，避免 sed -i + cat >> 写入 timelimit.db 过程中读到半成品
+            time.sleep(0.5)
+            _push(reset_users=reset_users)
+            after_mud = MUD.read_text()
+            after_time = TIME.read_bytes() if TIME.is_file() else b''
+            after_digest = ssr_config_signature(after_mud, after_time)
+            try:
+                pushed_digest = WATCH_STATE.read_text().strip()
+            except FileNotFoundError:
+                pushed_digest = ''
+            if after_digest == pushed_digest:
+                return
 
 
 def apply_config():
     payload = json.load(sys.stdin)
     incoming = rows(payload['mudb'])
+    reset_users = set(payload.get('reset_users') or [])
+    force_restart = bool(payload.get('force_restart', False))
+
+    # 始终先原子写入到期时间表 timelimit.db
+    if 'timelimit_b64' in payload and payload['timelimit_b64'] is not None:
+        atomic_write(TIME, base64.b64decode(payload['timelimit_b64'], validate=True), 0o644)
+
+    existing_before = rows(MUD.read_text()) if MUD.exists() else []
+    need_mudb_update = (
+        force_restart
+        or bool(reset_users)
+        or ssr_mud_signature(incoming) != ssr_mud_signature(existing_before)
+        or not ssr_pids()
+    )
+    if not need_mudb_update:
+        print('到期时间配置已应用（用户配置无变更，免重启 SSR）。')
+        return
 
     # 先平稳停止 SSR 服务，确保 SSR 将内存中的实时最新流量完整刷盘到 mudb.json
     stop_ssr()
 
     existing = rows(MUD.read_text()) if MUD.exists() else []
     old = {user_key(x): x for x in existing}
-    # The replica's local traffic counters must not be replaced by master's values.
+    # 保留副机本地流量计数，但若主机已清空该用户流量，则副机同步清零
     for item in incoming:
-        previous = old.get(user_key(item), {})
-        item['u'] = previous.get('u', 0)
-        item['d'] = previous.get('d', 0)
+        key = user_key(item)
+        if key in reset_users:
+            item['u'] = 0
+            item['d'] = 0
+        else:
+            previous = old.get(key, {})
+            item['u'] = previous.get('u', 0)
+            item['d'] = previous.get('d', 0)
     write_json(MUD, incoming)
-    atomic_write(TIME, base64.b64decode(payload['timelimit_b64'], validate=True), 0o600)
     start_ssr()
     print('配置已应用。')
 
@@ -368,54 +577,73 @@ def snapshot():
 
 
 def merge_traffic():
-    c = config()
-    if c.get('role') != 'master':
-        raise RuntimeError('当前未设为主机')
-    remote = json.loads(ssh(c['peer'], BIN + ' snapshot'))
-    replica = rows(base64.b64decode(remote['mudb_b64'], validate=True).decode())
-    master = rows(MUD.read_text())
-    ledger_path = STATE / 'ledger.json'
-    try:
-        ledger = json.loads(ledger_path.read_text())
-    except FileNotFoundError:
-        ledger = {}
-    local = {user_key(x): x for x in master}
-    added = {'u': 0, 'd': 0}
-    matched = 0
-    for peer_row in replica:
-        key = user_key(peer_row)
-        if key not in local:
-            continue
-        matched += 1
-        is_new_user = (key not in ledger)
-        last = ledger.setdefault(key, {})
-        for field in ('u', 'd'):
-            current = max(0, int(peer_row.get(field, 0) or 0))
-            if field not in last:
-                # 新建用户且本地流量为 0 时，初始基准线设为 0，避免吞掉副机新跑的流量
-                if is_new_user and int(local[key].get(field, 0) or 0) == 0:
-                    last[field] = 0
-                else:
+    with state_lock():
+        c = config()
+        if c.get('role') != 'master':
+            raise RuntimeError('当前未设为主机')
+        remote = json.loads(ssh(c['peer'], BIN + ' snapshot'))
+        replica = rows(base64.b64decode(remote['mudb_b64'], validate=True).decode())
+        master = rows(MUD.read_text())
+        ledger_path = STATE / 'ledger.json'
+        try:
+            ledger = json.loads(ledger_path.read_text())
+        except FileNotFoundError:
+            ledger = {}
+        local = {user_key(x): x for x in master}
+        added = {'u': 0, 'd': 0}
+        matched = 0
+        for peer_row in replica:
+            key = user_key(peer_row)
+            if key not in local:
+                continue
+            matched += 1
+            is_new_user = (key not in ledger)
+            last = ledger.setdefault(key, {})
+            for field in ('u', 'd'):
+                current = max(0, int(peer_row.get(field, 0) or 0))
+                if field not in last:
+                    # 新建用户且本地流量为 0 时，初始基准线设为 0，避免吞掉副机新跑的流量
+                    if is_new_user and int(local[key].get(field, 0) or 0) == 0:
+                        last[field] = 0
+                    else:
+                        last[field] = current
+                        continue
+                previous = max(0, int(last.get(field, 0) or 0))
+                if current < previous:
                     last[field] = current
                     continue
-            previous = max(0, int(last.get(field, 0) or 0))
-            if current < previous:
+                delta = max(0, current - previous)
+                local[key][field] = int(local[key].get(field, 0) or 0) + delta
+                added[field] += delta
                 last[field] = current
-                continue
-            delta = max(0, current - previous)
-            local[key][field] = int(local[key].get(field, 0) or 0) + delta
-            added[field] += delta
-            last[field] = current
-    write_json(MUD, master)
-    write_json(ledger_path, ledger)
-    print('副机流量已合并：匹配用户 %d 个，上传 +%d 字节，下载 +%d 字节。' %
-          (matched, added['u'], added['d']))
+        write_json(MUD, master)
+        write_json(ledger_path, ledger)
+        save_master_traffic(master)
+        if enforce_limits(master):
+            reload_ssr()
+            _push()
+        print('副机流量已合并：匹配用户 %d 个，上传 +%d 字节，下载 +%d 字节。' %
+              (matched, added['u'], added['d']))
 
 
-def install_units():
-    systemd = '''[Unit]\nDescription=Push SSR2VPS master configuration after local data changes\n\n[Path]\nPathChanged=/usr/local/shadowsocksr/mudb.json\nPathChanged=/usr/local/SSR-Bash-Python/timelimit.db\nUnit=ssr2vps-watch.service\n\n[Install]\nWantedBy=multi-user.target\n'''
-    service = '''[Unit]\nDescription=Synchronize SSR2VPS configuration\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps watch-check\n'''
-    timer = '''[Unit]\nDescription=Merge replica SSR traffic every 10 minutes\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=10min\nAccuracySec=1s\nUnit=ssr2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n'''
+def read_traffic_interval(default='10min', legacy=('66min',)):
+    try:
+        raw = Path(TIMER_UNIT).read_text()
+        match = re.search(r'^OnUnitActiveSec=(\S+)$', raw, re.M)
+        if match:
+            val = match.group(1)
+            if re.fullmatch(r'\d+(s|min|h)', val) and val not in legacy:
+                return val
+    except OSError:
+        pass
+    return default
+
+
+def install_units(preserve_interval=False):
+    traffic_interval = read_traffic_interval('10min', ('66min',)) if preserve_interval else '10min'
+    systemd = '''[Unit]\nDescription=Push SSR2VPS master configuration after local data changes\n\n[Path]\nPathChanged=/usr/local/shadowsocksr/mudb.json\nPathModified=/usr/local/shadowsocksr/mudb.json\nPathChanged=/usr/local/SSR-Bash-Python/timelimit.db\nPathModified=/usr/local/SSR-Bash-Python/timelimit.db\nUnit=ssr2vps-watch.service\n\n[Install]\nWantedBy=multi-user.target\n'''
+    service = '''[Unit]\nDescription=Synchronize SSR2VPS configuration\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps watch-check\n'''
+    timer = '''[Unit]\nDescription=Merge replica SSR traffic every %s\n\n[Timer]\nOnBootSec=%s\nOnUnitActiveSec=%s\nAccuracySec=1s\nUnit=ssr2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n''' % (traffic_interval, traffic_interval, traffic_interval)
     night = '''[Unit]\nDescription=Merge SSR2VPS replica traffic\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps merge-traffic\n'''
     sync_timer = '''[Unit]\nDescription=Check whether SSR2VPS peer remains bound\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\nUnit=ssr2vps-sync.service\n\n[Install]\nWantedBy=timers.target\n'''
     sync_service = '''[Unit]\nDescription=Check SSR2VPS peer binding\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps peer-status\n'''
@@ -423,7 +651,24 @@ def install_units():
     for path, content in ((PATH_UNIT, systemd), (SERVICE_UNIT, service), (WATCH_TIMER_UNIT, watch_timer), (TIMER_UNIT, timer), (NIGHT_UNIT, night), (SYNC_TIMER_UNIT, sync_timer), ('/etc/systemd/system/ssr2vps-sync.service', sync_service)):
         Path(path).write_text(content)
     subprocess.run(['systemctl', 'daemon-reload'], check=True)
+    subprocess.run(['systemctl', 'reset-failed', 'ssr2vps-watch.path', 'ssr2vps-watch.service',
+                    'ssr2vps-watch.timer', 'ssr2vps-traffic.timer', 'ssr2vps-sync.timer'], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(['systemctl', 'enable', '--now', 'ssr2vps-watch.path', 'ssr2vps-watch.timer', 'ssr2vps-traffic.timer', 'ssr2vps-sync.timer'], check=True)
+    subprocess.run(['systemctl', 'restart', 'ssr2vps-watch.path', 'ssr2vps-watch.timer', 'ssr2vps-traffic.timer', 'ssr2vps-sync.timer'], check=True)
+
+
+def upgrade():
+    if os.geteuid() != 0:
+        raise RuntimeError('请使用 root 运行')
+    c = config()
+    if c.get('role') != 'master' or not c.get('peer'):
+        print('SSR：未配置为主机，已更新本地程序。')
+        return
+    install_units(preserve_interval=True)
+    sync_bin_to_peer(c['peer'], force=True)
+    push(force_restart=True)
+    print('SSR：主机与副机已升级并完成全量配置和到期时间同步。')
 
 
 def setup(role):
@@ -442,10 +687,10 @@ def setup(role):
             data['peer_port'] = port
         save_config(data)
         install_units()
-        for p in (STATE / 'ledger.json', STATE / 'watch-signature'):
+        for p in (STATE / 'ledger.json', WATCH_STATE, MASTER_TRAFFIC_STATE, PEER_BIN_STATE):
             p.unlink(missing_ok=True)
         reset_peer_traffic(peer)
-        push()
+        push(force_restart=True)
         try:
             ssh(peer, BIN + ' register-master-ip')
         except (OSError, subprocess.CalledProcessError):
@@ -579,8 +824,9 @@ def main():
         elif cmd == 'register-master-ip': register_master_ip()
         elif cmd == 'peer-status': peer_status()
         elif cmd == 'watch-check': watch_check()
+        elif cmd == 'upgrade': upgrade()
         elif cmd == 'unbind-peer': apply_peer_unbind()
-        else: raise RuntimeError('用法: ssr2vps [menu|push|apply-config|snapshot|merge-traffic|reset-traffic]')
+        else: raise RuntimeError('用法: ssr2vps [menu|push|apply-config|snapshot|merge-traffic|reset-traffic|upgrade]')
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, RuntimeError) as e:
         print('错误: ' + str(e), file=sys.stderr)
         if isinstance(e, subprocess.CalledProcessError) and e.stderr:
@@ -600,6 +846,8 @@ trap 'rm -f "$tmp"' EXIT HUP INT TERM
 cat > "$tmp" <<'__SX_XUI2VPS_PYTHON__'
 #!/usr/bin/env python3
 """Sync 3xs x-ui inbound/client config and merge replica traffic deltas."""
+from contextlib import closing, contextmanager
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -621,9 +869,29 @@ SERVICE_UNIT = '/etc/systemd/system/xui2vps-watch.service'
 TIMER_UNIT = '/etc/systemd/system/xui2vps-traffic.timer'
 NIGHT_UNIT = '/etc/systemd/system/xui2vps-traffic.service'
 SYNC_TIMER_UNIT = '/etc/systemd/system/xui2vps-sync.timer'
+SYNC_SERVICE_UNIT = '/etc/systemd/system/xui2vps-sync.service'
+MASTER_TRAFFIC_STATE = STATE / 'master-traffic.json'
+PEER_BIN_STATE = STATE / 'peer-bin.sha256'
 TABLES = ('inbounds', 'client_traffics')
 INBOUND_COUNTERS = ('up', 'down', 'all_time')
 CLIENT_COUNTERS = ('up', 'down', 'all_time', 'last_online')
+INBOUND_SYNC_COLS = (
+    'remark', 'enable', 'listen', 'tag', 'protocol',
+    'stream_settings', 'sniffing', 'total', 'expiry_time',
+    'traffic_reset', 'allocate',
+)
+
+
+@contextmanager
+def state_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE / '.lock'
+    with open(lock_path, 'w') as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def atomic_write(path, data, mode=0o600):
@@ -656,7 +924,7 @@ def disable_units():
     subprocess.run(['systemctl', 'disable', '--now', 'xui2vps-watch.path',
                     'xui2vps-traffic.timer', 'xui2vps-sync.timer'], check=False,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for p in (PATH_UNIT, SERVICE_UNIT, TIMER_UNIT, NIGHT_UNIT, SYNC_TIMER_UNIT):
+    for p in (PATH_UNIT, SERVICE_UNIT, TIMER_UNIT, NIGHT_UNIT, SYNC_TIMER_UNIT, SYNC_SERVICE_UNIT):
         Path(p).unlink(missing_ok=True)
     subprocess.run(['systemctl', 'daemon-reload'], check=False)
 
@@ -678,7 +946,8 @@ def peer_status():
 def apply_peer_unbind():
     disable_units()
     CONFIG.unlink(missing_ok=True)
-    for p in (STATE / 'last_sync.json', STATE / 'config.sha256', STATE / 'ledger.json'):
+    for p in (STATE / 'last_sync.json', STATE / 'config.sha256', STATE / 'ledger.json',
+              MASTER_TRAFFIC_STATE, PEER_BIN_STATE):
         p.unlink(missing_ok=True)
 
 
@@ -686,7 +955,7 @@ def reset_traffic():
     if not DB.is_file():
         return
     try:
-        with open_db() as db:
+        with closing(open_db()) as db:
             db.execute('BEGIN IMMEDIATE')
             try:
                 ib_cols = table_columns(db, 'inbounds')
@@ -707,17 +976,29 @@ def reset_traffic():
         print('重置副机 x-ui 流量失败：%s' % e, file=sys.stderr)
 
 
-def sync_bin_to_peer(peer):
+def sync_bin_to_peer(peer, force=False):
+    bin_path = Path(BIN)
+    if not bin_path.is_file():
+        return
+    raw = bin_path.read_bytes()
+    tag = peer + ':' + hashlib.sha256(raw).hexdigest()
+    if not force:
+        try:
+            if PEER_BIN_STATE.read_text().strip() == tag:
+                return
+        except OSError:
+            pass
+    cmd = 'cat > {0}.tmp && chmod 0755 {0}.tmp && mv -f {0}.tmp {0}'.format(BIN)
     try:
-        bin_path = Path(BIN)
-        if bin_path.is_file():
-            ssh(peer, 'cat > ' + BIN + ' && chmod 0755 ' + BIN, stdin=bin_path.read_bytes())
+        ssh(peer, cmd, stdin=raw)
+        atomic_write(PEER_BIN_STATE, (tag + '\n').encode())
     except Exception:
-        pass
+        if force:
+            raise
 
 
 def reset_peer_traffic(peer):
-    sync_bin_to_peer(peer)
+    sync_bin_to_peer(peer, force=False)
     try:
         ssh(peer, BIN + ' reset-traffic')
     except (OSError, subprocess.CalledProcessError):
@@ -842,7 +1123,7 @@ def extract_sync_state(tables):
     clients = tables.get('client_traffics', [])
     inbounds_by_id = {r['id']: r for r in inbounds if 'id' in r}
 
-    state = {'inbounds': {}, 'client_traffics': {}}
+    state = {'_v': 2, 'inbounds': {}, 'client_traffics': {}}
 
     for ib in inbounds:
         port = ib.get('port')
@@ -856,6 +1137,7 @@ def extract_sync_state(tables):
             ck = client_key(c)
             if ck:
                 clients_dict[ck] = dict(c)
+        settings_other = {k: v for k, v in settings.items() if k != 'clients'}
 
         state['inbounds'][port_str] = {
             'port': port,
@@ -866,6 +1148,11 @@ def extract_sync_state(tables):
             'tag': str(ib.get('tag') or ''),
             'stream_settings': str(ib.get('stream_settings') or ''),
             'sniffing': str(ib.get('sniffing') or ''),
+            'total': int(ib.get('total') or 0),
+            'expiry_time': int(ib.get('expiry_time') or 0),
+            'traffic_reset': str(ib.get('traffic_reset') or ''),
+            'allocate': str(ib.get('allocate') or ''),
+            'settings_other': settings_other,
             'clients': clients_dict
         }
 
@@ -887,6 +1174,55 @@ def extract_sync_state(tables):
     return state
 
 
+def load_master_traffic():
+    try:
+        data = json.loads(MASTER_TRAFFIC_STATE.read_text())
+        if isinstance(data, dict):
+            return data
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    return {}
+
+
+def save_master_traffic(tables):
+    inbounds = tables.get('inbounds', [])
+    inbounds_by_id = {r['id']: r for r in inbounds if 'id' in r}
+    snapshot_map = {'inbounds': {}, 'client_traffics': {}}
+    for table in TABLES:
+        for row in tables.get(table, []):
+            key = make_row_key(table, row, inbounds_by_id)
+            if not key:
+                continue
+            snapshot_map[table][key] = {
+                'up': max(0, int(row.get('up') or 0)),
+                'down': max(0, int(row.get('down') or 0)),
+            }
+    atomic_write(MASTER_TRAFFIC_STATE,
+                 (json.dumps(snapshot_map, ensure_ascii=False, separators=(',', ':')) + '\n').encode())
+
+
+def detect_master_traffic_resets(tables):
+    prev = load_master_traffic()
+    if not prev:
+        return [], []
+    inbounds = tables.get('inbounds', [])
+    inbounds_by_id = {r['id']: r for r in inbounds if 'id' in r}
+    resets = {'inbounds': [], 'client_traffics': []}
+    for table in TABLES:
+        prev_table = prev.get(table, {})
+        for row in tables.get(table, []):
+            key = make_row_key(table, row, inbounds_by_id)
+            if not key or key not in prev_table:
+                continue
+            curr_up = max(0, int(row.get('up') or 0))
+            curr_down = max(0, int(row.get('down') or 0))
+            prev_up = max(0, int(prev_table[key].get('up') or 0))
+            prev_down = max(0, int(prev_table[key].get('down') or 0))
+            if (prev_up > 0 and curr_up < prev_up) or (prev_down > 0 and curr_down < prev_down):
+                resets[table].append(key)
+    return resets['inbounds'], resets['client_traffics']
+
+
 def two_way_sync(master_db, remote_tables, last_sync_state):
     m_tables = {
         'inbounds': rows(master_db, 'inbounds'),
@@ -904,6 +1240,9 @@ def two_way_sync(master_db, remote_tables, last_sync_state):
     m_inbounds = m_state['inbounds']
     r_inbounds = r_state['inbounds']
     s_inbounds = s_state.get('inbounds', {})
+    m_ct_states = m_state['client_traffics']
+    r_ct_states = r_state['client_traffics']
+    s_ct_states = s_state.get('client_traffics', {})
 
     master_changed = False
     replica_needs_push = False
@@ -1062,30 +1401,36 @@ def two_way_sync(master_db, remote_tables, last_sync_state):
                     r_client = r_cmap[ckey]
                     s_client = s_cmap.get(ckey, {})
 
-                    if r_client != s_client and m_client == s_client:
+                    ct_key = f"{port_str}_{ckey}"
+                    m_ct_s = m_ct_states.get(ct_key)
+                    r_ct_s = r_ct_states.get(ct_key)
+                    s_ct_s = s_ct_states.get(ct_key)
+
+                    r_ct_changed = (s_ct_s is not None and r_ct_s is not None and r_ct_s != s_ct_s)
+                    m_ct_changed = (s_ct_s is not None and m_ct_s is not None and m_ct_s != s_ct_s)
+                    ct_differs = (m_ct_s is not None and r_ct_s is not None and m_ct_s != r_ct_s)
+
+                    r_changed = (r_client != s_client) or r_ct_changed
+                    m_changed = (m_client != s_client) or m_ct_changed
+
+                    if r_changed and not m_changed:
                         m_cmap[ckey] = r_client
                         m_settings_changed = True
                         r_ct = r_ct_by_email.get(ckey, {})
                         if r_ct:
-                            master_db.execute(
-                                'UPDATE client_traffics SET enable=?, expiry_time=?, total=?, reset=? WHERE inbound_id=? AND email=?',
-                                [r_ct.get('enable', 1), r_ct.get('expiry_time', 0), r_ct.get('total', 0),
-                                 r_ct.get('reset', 0), m_curr_ib['id'], ckey]
-                            )
+                            ct_upd_cols = [c for c in ('enable', 'expiry_time', 'total', 'reset')
+                                           if c in client_cols and c in r_ct]
+                            if ct_upd_cols:
+                                ct_assign = ','.join('"%s"=?' % c for c in ct_upd_cols)
+                                master_db.execute(
+                                    'UPDATE client_traffics SET %s WHERE inbound_id=? AND email=?' % ct_assign,
+                                    [r_ct.get(c) for c in ct_upd_cols] + [m_curr_ib['id'], ckey]
+                                )
                         master_changed = True
                         print('端口 %s 线路：检测到副机修改了客户端 %s 设置，已同步更新主机' % (port_str, ckey))
-                    elif m_client != s_client and r_client == s_client:
+                    elif m_changed or m_client != r_client or ct_differs:
                         replica_needs_push = True
                         print('端口 %s 线路：检测到主机修改了客户端 %s 设置，将同步更新副机' % (port_str, ckey))
-                    elif m_client != s_client and r_client != s_client and m_client != r_client:
-                        replica_needs_push = True
-
-            if m_settings_changed:
-                m_settings['clients'] = list(m_cmap.values())
-                new_settings_str = json.dumps(m_settings, ensure_ascii=False)
-                master_db.execute('UPDATE inbounds SET settings = ? WHERE id = ?',
-                                  [new_settings_str, m_curr_ib['id']])
-                master_changed = True
 
             m_ib_state = m_inbounds.get(port_str, {})
             r_ib_state = r_inbounds.get(port_str, {})
@@ -1094,23 +1439,42 @@ def two_way_sync(master_db, remote_tables, last_sync_state):
             m_ib_conf = {k: v for k, v in m_ib_state.items() if k != 'clients'}
             r_ib_conf = {k: v for k, v in r_ib_state.items() if k != 'clients'}
             s_ib_conf = {k: v for k, v in s_ib_state.items() if k != 'clients'}
+            # 兼容旧版 last_sync.json 缺失新增字段，避免升级瞬间误判为副机修改
+            if s_ib_conf:
+                for k, v in m_ib_conf.items():
+                    if k not in s_ib_conf:
+                        s_ib_conf[k] = v
 
             if r_ib_conf != s_ib_conf and m_ib_conf == s_ib_conf:
-                upd_cols = [c for c in ('remark', 'enable', 'listen', 'tag', 'stream_settings', 'sniffing')
+                upd_cols = [c for c in INBOUND_SYNC_COLS
                             if c in inbound_cols and c in r_curr_ib]
-                assignments = ','.join('"%s"=?' % c for c in upd_cols)
-                master_db.execute('UPDATE inbounds SET %s WHERE id = ?' % assignments,
-                                  [r_curr_ib.get(c) for c in upd_cols] + [m_curr_ib['id']])
+                if upd_cols:
+                    assignments = ','.join('"%s"=?' % c for c in upd_cols)
+                    master_db.execute('UPDATE inbounds SET %s WHERE id = ?' % assignments,
+                                      [r_curr_ib.get(c) for c in upd_cols] + [m_curr_ib['id']])
+                if r_ib_conf.get('settings_other') != m_ib_conf.get('settings_other'):
+                    new_m_settings = dict(r_ib_conf.get('settings_other') or {})
+                    if 'clients' in m_settings or m_cmap:
+                        new_m_settings['clients'] = list(m_cmap.values())
+                    m_settings = new_m_settings
+                    m_settings_changed = True
                 master_changed = True
                 print('端口 %s 线路：检测到副机修改了入站配置，已同步更新主机' % port_str)
-            elif m_ib_conf != s_ib_conf and r_ib_conf == s_ib_conf:
+            elif m_ib_conf != s_ib_conf or m_ib_conf != r_ib_conf:
                 replica_needs_push = True
+
+            if m_settings_changed:
+                if 'clients' in m_settings or m_cmap:
+                    m_settings['clients'] = list(m_cmap.values())
+                new_settings_str = json.dumps(m_settings, ensure_ascii=False)
+                master_db.execute('UPDATE inbounds SET settings = ? WHERE id = ?',
+                                  [new_settings_str, m_curr_ib['id']])
+                master_changed = True
 
     return master_changed, replica_needs_push
 
 
-def sync_and_push(force=False, remote_tables=None):
-    peer_status()
+def _sync_and_push(force=False, remote_tables=None, reset_inbounds=None, reset_clients=None):
     c = config()
     if c.get('role') != 'master':
         raise RuntimeError('当前未设为主机')
@@ -1118,8 +1482,15 @@ def sync_and_push(force=False, remote_tables=None):
     if remote_tables is None:
         try:
             remote_raw = ssh(c['peer'], BIN + ' snapshot')
-            remote_tables = json.loads(remote_raw).get('tables', {})
-        except Exception as e:
+            remote_obj = json.loads(remote_raw)
+            remote_role = remote_obj.get('role')
+            if remote_role is not None and remote_role != 'replica':
+                disable_units()
+                CONFIG.unlink(missing_ok=True)
+                print('检测到副机已取消绑定，主机同步也已取消。')
+                return False, {}
+            remote_tables = remote_obj.get('tables', {})
+        except Exception:
             if force:
                 raise
             return False, {}
@@ -1133,18 +1504,21 @@ def sync_and_push(force=False, remote_tables=None):
     master_changed = False
     replica_needs_push = False
 
-    with open_db() as db:
-        db.execute('BEGIN IMMEDIATE')
-        try:
-            master_changed, replica_needs_push = two_way_sync(db, remote_tables, last_sync_state)
-            if master_changed:
-                db.commit()
-                subprocess.run(['systemctl', 'restart', 'x-ui'], check=False)
-            else:
+    # 当 force=True 且尚无基线状态时，以主机为准直接覆盖推送，避免把副机旧数据拉回主机
+    if not (force and not last_sync_state):
+        with closing(open_db()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                master_changed, replica_needs_push = two_way_sync(db, remote_tables, last_sync_state)
+                if master_changed:
+                    db.commit()
+                else:
+                    db.rollback()
+            except Exception:
                 db.rollback()
-        except Exception:
-            db.rollback()
-            raise
+                raise
+        if master_changed:
+            subprocess.run(['systemctl', 'restart', 'x-ui'], check=False)
 
     payload = database_snapshot()
     signature = config_signature(payload)
@@ -1158,23 +1532,74 @@ def sync_and_push(force=False, remote_tables=None):
         except OSError:
             pass
 
-    if force or master_changed or replica_needs_push or sig_changed:
+    auto_reset_ib, auto_reset_ct = detect_master_traffic_resets(payload['tables'])
+    all_reset_ib = sorted(set(reset_inbounds or []) | set(auto_reset_ib))
+    all_reset_ct = sorted(set(reset_clients or []) | set(auto_reset_ct))
+    traffic_reset_needed = bool(all_reset_ib or all_reset_ct)
+
+    if force or master_changed or replica_needs_push or sig_changed or traffic_reset_needed:
+        payload['reset_inbounds'] = all_reset_ib
+        payload['reset_clients'] = all_reset_ct
+        sync_bin_to_peer(c['peer'])
         raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
         ssh(c['peer'], BIN + ' apply-config', raw)
         atomic_write(signature_path, (signature + '\n').encode())
+        if traffic_reset_needed:
+            ledger_path = STATE / 'ledger.json'
+            try:
+                ledger = json.loads(ledger_path.read_text())
+            except (FileNotFoundError, ValueError):
+                ledger = {}
+            for table, keys in (('inbounds', all_reset_ib), ('client_traffics', all_reset_ct)):
+                if keys:
+                    t_ledger = ledger.setdefault(table, {})
+                    for k in keys:
+                        entry = t_ledger.setdefault(k, {})
+                        entry['up'] = 0
+                        entry['down'] = 0
+            atomic_write(ledger_path, (json.dumps(ledger, ensure_ascii=False, separators=(',', ':')) + '\n').encode())
         print('x-ui 入站/用户配置已同步到副机；副机本地流量计数已保留。')
 
     new_sync_state = extract_sync_state(payload['tables'])
     atomic_write(last_sync_path, (json.dumps(new_sync_state, ensure_ascii=False, indent=2) + '\n').encode())
+    save_master_traffic(payload['tables'])
     return True, remote_tables
 
 
+def sync_and_push(force=False, remote_tables=None):
+    with state_lock():
+        return _sync_and_push(force=force, remote_tables=remote_tables)
+
+
 def push(force=False):
-    peer_status()
-    c = config()
-    if c.get('role') != 'master':
-        raise RuntimeError('当前未设为主机')
-    sync_and_push(force=force)
+    with state_lock():
+        c = config()
+        if c.get('role') != 'master':
+            raise RuntimeError('当前未设为主机')
+        _sync_and_push(force=force)
+
+
+def watch_check():
+    """本地快速检测：仅在主机配置变更或流量清零时才发起 SSH 同步，避免 WAL 常规流量写入触发高频 SSH。"""
+    with state_lock():
+        c = config()
+        if c.get('role') != 'master' or not c.get('peer'):
+            return
+        payload = database_snapshot()
+        signature = config_signature(payload)
+        signature_path = STATE / 'config.sha256'
+        sig_changed = True
+        if signature_path.exists():
+            try:
+                if signature_path.read_text().strip() == signature:
+                    sig_changed = False
+            except OSError:
+                pass
+        reset_ib, reset_ct = detect_master_traffic_resets(payload['tables'])
+        if not sig_changed and not reset_ib and not reset_ct:
+            save_master_traffic(payload['tables'])
+            return
+        _sync_and_push(force=False, reset_inbounds=reset_ib, reset_clients=reset_ct)
 
 
 def config_signature(payload):
@@ -1198,78 +1623,93 @@ def apply_config():
     payload = json.load(sys.stdin)
     incoming = payload.get('tables', {})
     columns = payload.get('columns', {})
+    reset_inbounds = set(payload.get('reset_inbounds') or [])
+    reset_clients = set(payload.get('reset_clients') or [])
     if any(not isinstance(incoming.get(t), list) or not isinstance(columns.get(t), list)
            for t in TABLES):
         raise RuntimeError('收到的配置数据格式无效')
-    with open_db() as db:
-        for table in TABLES:
-            if set(table_columns(db, table)) != set(columns[table]):
-                raise RuntimeError('主副机 %s 表结构不一致，请先统一 3xs/x-ui 版本' % table)
-        db.execute('BEGIN IMMEDIATE')
-        try:
-            local = {t: rows(db, t) for t in TABLES}
 
-            local_inbounds_by_id = {r['id']: r for r in local['inbounds'] if 'id' in r}
-            old_inbounds = {r.get('port') or r.get('id'): r for r in local['inbounds']}
+    subprocess.run(['systemctl', 'stop', 'x-ui'], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with closing(open_db()) as db:
+            for table in TABLES:
+                if set(table_columns(db, table)) != set(columns[table]):
+                    raise RuntimeError('主副机 %s 表结构不一致，请先统一 3xs/x-ui 版本' % table)
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                local = {t: rows(db, t) for t in TABLES}
 
-            old_clients = {}
-            for r in local['client_traffics']:
-                email = str(r.get('email') or '').strip()
-                inbound_id = r.get('inbound_id')
-                port = ''
-                if inbound_id in local_inbounds_by_id:
-                    port = str(local_inbounds_by_id[inbound_id].get('port') or '')
-                if email and port:
-                    old_clients[f"{port}_{email}"] = r
-                if email:
-                    old_clients[email] = r
-                if 'id' in r:
-                    old_clients[f"id_{r['id']}"] = r
+                local_inbounds_by_id = {r['id']: r for r in local['inbounds'] if 'id' in r}
+                old_inbounds = {r.get('port') or r.get('id'): r for r in local['inbounds']}
 
-            for table in ('client_traffics', 'inbounds'):
-                db.execute('DELETE FROM "%s"' % table)
+                old_clients = {}
+                for r in local['client_traffics']:
+                    email = str(r.get('email') or '').strip()
+                    inbound_id = r.get('inbound_id')
+                    port = ''
+                    if inbound_id in local_inbounds_by_id:
+                        port = str(local_inbounds_by_id[inbound_id].get('port') or '')
+                    if email and port:
+                        old_clients[f"{port}_{email}"] = r
+                    if email:
+                        old_clients[email] = r
+                    if not email and 'id' in r:
+                        old_clients[f"id_{r['id']}"] = r
 
-            incoming_inbounds_by_id = {r['id']: r for r in incoming.get('inbounds', []) if 'id' in r}
+                for table in ('client_traffics', 'inbounds'):
+                    db.execute('DELETE FROM "%s"' % table)
 
-            for table in ('inbounds', 'client_traffics'):
-                cols = table_columns(db, table)
-                if not incoming[table]:
-                    continue
-                marks = ','.join('?' for _ in cols)
-                names = ','.join('"%s"' % x for x in cols)
-                for row in incoming[table]:
-                    item = dict(row)
-                    if table == 'inbounds':
-                        previous = old_inbounds.get(item.get('port') or item.get('id'), {})
-                    else:
-                        email = str(item.get('email') or '').strip()
-                        inbound_id = item.get('inbound_id')
-                        port = ''
-                        if inbound_id in incoming_inbounds_by_id:
-                            port = str(incoming_inbounds_by_id[inbound_id].get('port') or '')
-                        previous = (old_clients.get(f"{port}_{email}") or
-                                    old_clients.get(email) or
-                                    old_clients.get(f"id_{item.get('id')}") or {})
+                incoming_inbounds_by_id = {r['id']: r for r in incoming.get('inbounds', []) if 'id' in r}
 
-                    counters = INBOUND_COUNTERS if table == 'inbounds' else CLIENT_COUNTERS
-                    for key in counters:
-                        if key in item:
-                            val = previous.get(key)
-                            item[key] = int(val) if val is not None else 0
+                for table in ('inbounds', 'client_traffics'):
+                    cols = table_columns(db, table)
+                    if not incoming[table]:
+                        continue
+                    marks = ','.join('?' for _ in cols)
+                    names = ','.join('"%s"' % x for x in cols)
+                    for row in incoming[table]:
+                        item = dict(row)
+                        row_reset = False
+                        if table == 'inbounds':
+                            previous = old_inbounds.get(item.get('port') or item.get('id'), {})
+                            row_reset = make_row_key('inbounds', item) in reset_inbounds
+                        else:
+                            email = str(item.get('email') or '').strip()
+                            inbound_id = item.get('inbound_id')
+                            port = ''
+                            if inbound_id in incoming_inbounds_by_id:
+                                port = str(incoming_inbounds_by_id[inbound_id].get('port') or '')
+                            if email:
+                                previous = (old_clients.get(f"{port}_{email}") or
+                                            old_clients.get(email) or {})
+                            else:
+                                previous = old_clients.get(f"id_{item.get('id')}") or {}
+                            row_reset = make_row_key('client_traffics', item, incoming_inbounds_by_id) in reset_clients
 
-                    db.execute('INSERT INTO "%s" (%s) VALUES (%s)' % (table, names, marks),
-                               [item.get(k) for k in cols])
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-    print('副机已应用入站/用户配置，副机已有流量累计值保留。')
-    subprocess.run(['systemctl', 'restart', 'x-ui'], check=True)
-    print('副机 x-ui 已重启，新线路配置已生效。')
+                        counters = INBOUND_COUNTERS if table == 'inbounds' else CLIENT_COUNTERS
+                        for key in counters:
+                            if key in item:
+                                if row_reset and key in ('up', 'down'):
+                                    item[key] = 0
+                                else:
+                                    val = previous.get(key)
+                                    item[key] = int(val) if val is not None else 0
+
+                        db.execute('INSERT INTO "%s" (%s) VALUES (%s)' % (table, names, marks),
+                                   [item.get(k) for k in cols])
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+    finally:
+        subprocess.run(['systemctl', 'start', 'x-ui'], check=True)
+    print('副机已应用入站/用户配置，副机已有流量累计值保留，x-ui 已重启生效。')
 
 
 def snapshot():
     payload = database_snapshot()
+    payload['role'] = config().get('role', 'unbound')
     print(json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 
 
@@ -1376,15 +1816,15 @@ def merge_traffic_counters(db, remote):
             for k in stale_keys:
                 del ledger[table][k]
 
-    # 自动校准入站线路流量（防止端口流量虚高膨胀）并解除被误禁用的客户端
-    repair_database(db)
+    # 自动校准入站线路流量（防止端口流量虚高膨胀），自动模式下不覆盖管理员手动禁用
+    repair_database(db, auto_mode=True)
 
     atomic_write(ledger_path, (json.dumps(ledger, ensure_ascii=False, separators=(',', ':')) + '\n').encode())
     print('副机流量已合并：匹配记录 %d 条，上传 +%d 字节，下载 +%d 字节。' %
           (matched, totals['up'], totals['down']))
 
 
-def repair_database(db):
+def repair_database(db, auto_mode=False):
     """
     1. 校准入站端口流量为其实际客户端流量之和（彻底解决端口流量膨胀至几TB的Bug）。
     2. 解除被误禁用的客户端状态（针对流量未超配额且未到期、但因先前流量翻倍被锁死的情况）。
@@ -1411,6 +1851,7 @@ def repair_database(db):
     for ib in inbounds:
         ib_id = ib['id']
         port = ib.get('port')
+        was_inflated = False
         if ib_id in inbound_traffic_map and inbound_traffic_map[ib_id]['count'] > 0:
             calc_up = inbound_traffic_map[ib_id]['up']
             calc_down = inbound_traffic_map[ib_id]['down']
@@ -1420,6 +1861,7 @@ def repair_database(db):
 
             # 当入站端口统计流量大于客户端总和时，自动将其校准为客户端实际总和
             if (curr_up + curr_down) > (calc_up + calc_down):
+                was_inflated = True
                 upd_fields = ['"up"=?', '"down"=?']
                 upd_vals = [calc_up, calc_down]
                 if 'all_time' in inbound_cols:
@@ -1431,12 +1873,12 @@ def repair_database(db):
                 print('[修复] 端口 %s 线路流量从 %.2f GB 校准为客户端实际总和 %.2f GB' %
                       (port, (curr_up + curr_down) / (1024**3), (calc_up + calc_down) / (1024**3)))
 
-        # 检查入站线路是否因先前虚高超标而被误禁用
+        # 检查入站线路是否因先前虚高超标而被误禁用（自动模式仅在发生过虚高校准时恢复，避免覆盖手动禁用）
         total_limit = max(0, int(ib.get('total') or 0))
         exp_time = max(0, int(ib.get('expiry_time') or 0))
         calc_tot = inbound_traffic_map.get(ib_id, {}).get('up', 0) + inbound_traffic_map.get(ib_id, {}).get('down', 0)
         is_valid = (total_limit == 0 or calc_tot < total_limit) and (exp_time == 0 or exp_time > now_ms)
-        if is_valid and not ib.get('enable'):
+        if is_valid and not ib.get('enable') and (not auto_mode or was_inflated):
             db.execute('UPDATE inbounds SET enable = 1 WHERE id = ?', [ib_id])
             healed_inbounds += 1
             print('[修复] 端口 %s 线路已解除误禁用并重新启用' % port)
@@ -1466,15 +1908,17 @@ def repair_database(db):
             is_under_quota = (c_limit == 0 or c_tot_used < c_limit)
             is_not_expired = (c_exp == 0 or c_exp > now_ms)
 
-            # 仅当流量未超标、未过期，但 client_traffics.enable 却被置为 0 时进行自愈恢复
+            # 自动模式下仅当 settings 中客户端本身为启用状态但 client_traffics.enable 被锁为 0 时自愈，尊重管理员手动禁用
             if is_under_quota and is_not_expired:
+                if auto_mode and not c_dict.get('enable', True):
+                    continue
                 if not ct.get('enable'):
                     db.execute('UPDATE client_traffics SET enable = 1 WHERE id = ?', [ct['id']])
                     healed_clients += 1
                     print('[修复] 客户端 %s 流量未超标(%.2fG / %.2fG)且未到期，已解除误禁用(enable=1)' %
                           (email, c_tot_used / (1024**3), c_limit / (1024**3)))
 
-                if not c_dict.get('enable', True):
+                if not auto_mode and not c_dict.get('enable', True):
                     c_dict['enable'] = True
                     settings_changed = True
 
@@ -1488,7 +1932,7 @@ def repair_database(db):
 def repair_cmd():
     print('正在检查并修复 x-ui 数据库异常数据...')
     repaired_local = False
-    with open_db() as db:
+    with closing(open_db()) as db:
         db.execute('BEGIN IMMEDIATE')
         try:
             h_ib, h_ct = repair_database(db)
@@ -1518,44 +1962,85 @@ def repair_cmd():
 
 
 def merge_traffic():
-    peer_status()
-    c = config()
-    if c.get('role') != 'master':
-        raise RuntimeError('当前未设为主机')
+    with state_lock():
+        c = config()
+        if c.get('role') != 'master':
+            raise RuntimeError('当前未设为主机')
 
-    try:
-        remote_raw = ssh(c['peer'], BIN + ' snapshot')
-        remote = json.loads(remote_raw).get('tables', {})
-    except Exception as e:
-        raise RuntimeError('无法获取副机快照：%s' % e)
-
-    # 1. Sync any config/client changes bidirectionally
-    sync_and_push(force=False, remote_tables=remote)
-
-    # 2. Merge traffic deltas with baseline protection
-    with open_db() as db:
-        db.execute('BEGIN IMMEDIATE')
         try:
-            merge_traffic_counters(db, remote)
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
+            remote_raw = ssh(c['peer'], BIN + ' snapshot')
+            remote_obj = json.loads(remote_raw)
+            remote_role = remote_obj.get('role')
+            if remote_role is not None and remote_role != 'replica':
+                disable_units()
+                CONFIG.unlink(missing_ok=True)
+                print('检测到副机已取消绑定，主机同步也已取消。')
+                return
+            remote = remote_obj.get('tables', {})
+        except Exception as e:
+            raise RuntimeError('无法获取副机快照：%s' % e)
+
+        # 1. Sync any config/client changes bidirectionally
+        _sync_and_push(force=False, remote_tables=remote)
+
+        # 2. Merge traffic deltas with baseline protection
+        with closing(open_db()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                merge_traffic_counters(db, remote)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        save_master_traffic(database_snapshot()['tables'])
 
 
-def install_units():
+def read_traffic_interval(default='10min', legacy=('64min',)):
+    try:
+        raw = Path(TIMER_UNIT).read_text()
+        match = re.search(r'^OnUnitActiveSec=(\S+)$', raw, re.M)
+        if match:
+            val = match.group(1)
+            if re.fullmatch(r'\d+(s|min|h)', val) and val not in legacy:
+                return val
+    except OSError:
+        pass
+    return default
+
+
+def install_units(preserve_interval=False):
+    traffic_interval = read_traffic_interval('10min', ('64min',)) if preserve_interval else '10min'
     path_content = '''[Unit]\nDescription=Watch x-ui SQLite database for xui2vps changes\n\n[Path]\nPathChanged=/etc/x-ui/x-ui.db\nPathModified=/etc/x-ui/x-ui.db\nPathChanged=/etc/x-ui/x-ui.db-wal\nPathModified=/etc/x-ui/x-ui.db-wal\nUnit=xui2vps-watch.service\n\n[Install]\nWantedBy=multi-user.target\n'''
-    service = '''[Unit]\nDescription=Synchronize x-ui configuration to xui2vps replica\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps push-if-changed\n'''
-    timer = '''[Unit]\nDescription=Merge xui2vps replica traffic every 10 minutes\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=10min\nAccuracySec=1s\nUnit=xui2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n'''
-    sync_timer = '''[Unit]\nDescription=Retry xui2vps configuration sync\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=30s\nUnit=xui2vps-watch.service\n\n[Install]\nWantedBy=timers.target\n'''
+    service = '''[Unit]\nDescription=Synchronize x-ui configuration to xui2vps replica on local change\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps watch-check\n'''
+    sync_service = '''[Unit]\nDescription=Bidirectional x-ui configuration sync\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps push-if-changed\n'''
+    timer = '''[Unit]\nDescription=Merge xui2vps replica traffic every %s\n\n[Timer]\nOnBootSec=%s\nOnUnitActiveSec=%s\nAccuracySec=1s\nUnit=xui2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n''' % (traffic_interval, traffic_interval, traffic_interval)
+    sync_timer = '''[Unit]\nDescription=Retry xui2vps configuration sync\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=30s\nUnit=xui2vps-sync.service\n\n[Install]\nWantedBy=timers.target\n'''
     night = '''[Unit]\nDescription=Merge xui2vps replica traffic\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps merge-traffic\n'''
     for path, content in ((PATH_UNIT, path_content), (SERVICE_UNIT, service),
-                          (TIMER_UNIT, timer), (NIGHT_UNIT, night),
-                          (SYNC_TIMER_UNIT, sync_timer)):
+                          (SYNC_SERVICE_UNIT, sync_service), (TIMER_UNIT, timer),
+                          (NIGHT_UNIT, night), (SYNC_TIMER_UNIT, sync_timer)):
         Path(path).write_text(content)
     subprocess.run(['systemctl', 'daemon-reload'], check=True)
+    subprocess.run(['systemctl', 'reset-failed', 'xui2vps-watch.path', 'xui2vps-watch.service',
+                    'xui2vps-sync.service', 'xui2vps-traffic.timer', 'xui2vps-sync.timer'], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(['systemctl', 'enable', '--now', 'xui2vps-watch.path',
                     'xui2vps-traffic.timer', 'xui2vps-sync.timer'], check=True)
+    subprocess.run(['systemctl', 'restart', 'xui2vps-watch.path',
+                    'xui2vps-traffic.timer', 'xui2vps-sync.timer'], check=True)
+
+
+def upgrade():
+    if os.geteuid() != 0:
+        raise RuntimeError('请使用 root 运行')
+    c = config()
+    if c.get('role') != 'master' or not c.get('peer'):
+        print('XUI：未配置为主机，已更新本地程序。')
+        return
+    install_units(preserve_interval=True)
+    sync_bin_to_peer(c['peer'], force=True)
+    push(force=True)
+    print('XUI：主机与副机已升级并完成全量配置同步。')
 
 
 def setup(role):
@@ -1580,7 +2065,8 @@ def setup(role):
         data['peer_port'] = port
     save_config(data)
     install_units()
-    for p in (STATE / 'last_sync.json', STATE / 'config.sha256', STATE / 'ledger.json'):
+    for p in (STATE / 'last_sync.json', STATE / 'config.sha256', STATE / 'ledger.json',
+              MASTER_TRAFFIC_STATE, PEER_BIN_STATE):
         p.unlink(missing_ok=True)
     reset_peer_traffic(peer)
     push(force=True)
@@ -1705,17 +2191,19 @@ def main():
         if cmd == 'menu': menu()
         elif cmd == 'push': push(force=True)
         elif cmd == 'push-if-changed': push()
+        elif cmd == 'watch-check': watch_check()
         elif cmd == 'apply-config': apply_config()
         elif cmd == 'snapshot': snapshot()
         elif cmd == 'merge-traffic': merge_traffic()
         elif cmd == 'reset-traffic': reset_traffic_cmd()
         elif cmd == 'repair': repair_cmd()
+        elif cmd == 'upgrade': upgrade()
         elif cmd == 'status': print(config().get('role', 'unbound'))
         elif cmd == 'status-report': status_report()
         elif cmd == 'set-interval': set_interval()
         elif cmd == 'register-master-ip': register_master_ip()
         elif cmd == 'unbind-peer': apply_peer_unbind()
-        else: raise RuntimeError('用法: xui2vps [menu|push|apply-config|snapshot|merge-traffic|reset-traffic|repair]')
+        else: raise RuntimeError('用法: xui2vps [menu|push|watch-check|apply-config|snapshot|merge-traffic|reset-traffic|repair|upgrade]')
     except (OSError, ValueError, KeyError, sqlite3.Error,
             subprocess.CalledProcessError, RuntimeError) as e:
         print('错误: ' + str(e), file=sys.stderr)
@@ -1731,10 +2219,21 @@ install -m 0755 "$tmp" /usr/local/bin/xui2vps
 rm -f "$tmp"
 trap - EXIT HUP INT TERM
 
+if [ "${1:-}" = "--upgrade" ] || [ "${1:-}" = "upgrade" ]; then
+    printf '\n开始升级 sx2vps 至 v1.1.0 ...\n'
+    /usr/local/bin/ssr2vps upgrade
+    /usr/local/bin/xui2vps upgrade
+    printf '\n当前同步状态：\n'
+    /usr/local/bin/ssr2vps status-report
+    /usr/local/bin/xui2vps status-report
+    printf '\n升级完成！主机与副机已同步至最新版本。\n'
+    exit 0
+fi
+
 printf '\n当前同步状态：\n'
 /usr/local/bin/ssr2vps status-report
 /usr/local/bin/xui2vps status-report
-printf '\n主菜单 v1.0.9：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
+printf '\n主菜单 v1.1.0：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
 IFS= read -r choice || choice=
 case "$choice" in
     1) exec /usr/local/bin/ssr2vps menu ;;
