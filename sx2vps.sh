@@ -115,8 +115,7 @@ def peer_status():
         except (OSError, subprocess.CalledProcessError):
             return
         if result != 'replica':
-            disable_units()
-            CONFIG.unlink(missing_ok=True)
+            apply_peer_unbind()
             print('检测到副机已取消绑定，主机同步也已取消。')
 
 
@@ -285,6 +284,32 @@ def verify_replica_master(action='同步'):
     if bound_master and caller != bound_master:
         raise RuntimeError('拒绝来自非绑定主机 %s 的%s请求（当前仅接受主机 %s）' %
                            (caller, action, bound_master))
+
+
+def verify_unbind_peer():
+    """双向解绑校验：允许当前绑定的主机解绑副机，也允许当前绑定的副机通知主机解绑。"""
+    caller = ssh_client_ip()
+    if not caller:
+        return
+    c = config()
+    role = c.get('role', 'unbound')
+    if role == 'replica':
+        bound_master = str(c.get('master_ip') or '').strip()
+        if bound_master and caller != bound_master:
+            raise RuntimeError('拒绝来自非绑定主机 %s 的取消绑定请求（当前仅接受主机 %s）' %
+                               (caller, bound_master))
+    elif role == 'master':
+        peer = str(c.get('peer') or '').strip()
+        peer_host = peer.split('@', 1)[1] if '@' in peer else peer
+        if peer_host and caller != peer_host:
+            try:
+                import socket
+                resolved = {info[4][0] for info in socket.getaddrinfo(peer_host, None)}
+            except OSError:
+                resolved = set()
+            if caller not in resolved:
+                raise RuntimeError('拒绝来自非绑定副机 %s 的取消绑定请求（当前副机为 %s）' %
+                                   (caller, peer_host))
 
 
 def status_cmd():
@@ -507,17 +532,27 @@ def _push(reset_users=None, force_restart=False):
         'force_restart': bool(force_restart),
     }
     sync_bin_to_peer(c['peer'])
-    ssh(c['peer'], BIN + ' apply-config', json.dumps(payload).encode())
+    try:
+        ssh(c['peer'], BIN + ' apply-config', json.dumps(payload).encode())
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or b'').decode('utf-8', 'ignore')
+        if '并非副机角色' in err or '拒绝来自非绑定主机' in err:
+            apply_peer_unbind()
+            print('检测到副机已取消绑定或已切换主机，主机同步已自动取消。')
+            return
+        raise
     digest = ssr_config_signature(mud_raw, time_bytes)
     atomic_write(WATCH_STATE, (digest + '\n').encode())
     save_master_traffic(master_rows)
 
-    # 新建用户或已清空流量的用户基准线初始化为 0，同时清理已删除用户的陈旧记账
+    # 仅对明确清空流量的用户，或记账本已存在且本地流量为 0 的新用户初始化基准为 0；
+    # 避免记账本缺失/迁移后把副机已有历史流量翻倍叠加到主机！
     ledger_path = STATE / 'ledger.json'
     try:
         ledger = json.loads(ledger_path.read_text())
     except (FileNotFoundError, ValueError):
         ledger = {}
+    had_ledger = bool(ledger)
     valid_keys = set()
     ledger_changed = False
     reset_set = set(reset_list)
@@ -526,9 +561,13 @@ def _push(reset_users=None, force_restart=False):
         if not k:
             continue
         valid_keys.add(k)
-        if k not in ledger or k in reset_set:
+        if k in reset_set:
             ledger[k] = {'u': 0, 'd': 0}
             ledger_changed = True
+        elif had_ledger and k not in ledger:
+            if int(r.get('u', 0) or 0) == 0 and int(r.get('d', 0) or 0) == 0:
+                ledger[k] = {'u': 0, 'd': 0}
+                ledger_changed = True
     for stale in [k for k in list(ledger.keys()) if k not in valid_keys]:
         del ledger[stale]
         ledger_changed = True
@@ -632,7 +671,15 @@ def merge_traffic():
         c = config()
         if c.get('role') != 'master':
             raise RuntimeError('当前未设为主机')
-        remote = json.loads(ssh(c['peer'], BIN + ' snapshot'))
+        try:
+            remote = json.loads(ssh(c['peer'], BIN + ' snapshot'))
+        except subprocess.CalledProcessError as e:
+            err = (e.stderr or b'').decode('utf-8', 'ignore')
+            if '并非副机角色' in err or '拒绝来自非绑定主机' in err:
+                apply_peer_unbind()
+                print('检测到副机已取消绑定或已切换主机，主机同步已自动取消。')
+                return
+            raise
         replica = rows(base64.b64decode(remote['mudb_b64'], validate=True).decode())
         master = rows(MUD.read_text())
         ledger_path = STATE / 'ledger.json'
@@ -696,7 +743,7 @@ def install_units(preserve_interval=False):
     service = '''[Unit]\nDescription=Synchronize SSR2VPS configuration\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps watch-check\n'''
     timer = '''[Unit]\nDescription=Merge replica SSR traffic every %s\n\n[Timer]\nOnBootSec=%s\nOnUnitActiveSec=%s\nAccuracySec=1s\nUnit=ssr2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n''' % (traffic_interval, traffic_interval, traffic_interval)
     night = '''[Unit]\nDescription=Merge SSR2VPS replica traffic\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps merge-traffic\n'''
-    sync_timer = '''[Unit]\nDescription=Check whether SSR2VPS peer remains bound\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=5min\nUnit=ssr2vps-sync.service\n\n[Install]\nWantedBy=timers.target\n'''
+    sync_timer = '''[Unit]\nDescription=Check whether SSR2VPS peer remains bound\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=1min\nUnit=ssr2vps-sync.service\n\n[Install]\nWantedBy=timers.target\n'''
     sync_service = '''[Unit]\nDescription=Check SSR2VPS peer binding\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps peer-status\n'''
     watch_timer = '''[Unit]\nDescription=Check SSR2VPS master data for missed file events\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=30s\nAccuracySec=1s\nUnit=ssr2vps-watch.service\n\n[Install]\nWantedBy=timers.target\n'''
     for path, content in ((PATH_UNIT, systemd), (SERVICE_UNIT, service), (WATCH_TIMER_UNIT, watch_timer), (TIMER_UNIT, timer), (NIGHT_UNIT, night), (SYNC_TIMER_UNIT, sync_timer), ('/etc/systemd/system/ssr2vps-sync.service', sync_service)):
@@ -763,13 +810,30 @@ def unbind():
     if os.geteuid() != 0:
         raise RuntimeError('请使用 root 运行')
     c = config()
+    notified = False
     if c.get('role') == 'master' and c.get('peer'):
         try:
             ssh(c['peer'], BIN + ' unbind-peer')
+            notified = True
         except (OSError, subprocess.CalledProcessError):
             print('无法联系副机；主机本地绑定仍会取消。', file=sys.stderr)
+    elif c.get('role') == 'replica' and c.get('master_ip'):
+        try:
+            subprocess.run(
+                ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
+                 'root@' + c['master_ip'], BIN + ' unbind-peer'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+            )
+            notified = True
+        except (OSError, subprocess.CalledProcessError):
+            pass
     apply_peer_unbind()
-    print('绑定已取消；SSR 用户和流量数据未删除。')
+    if notified:
+        print('主副机 SSR 绑定已同步取消；用户和流量数据未删除。')
+    elif c.get('role') == 'replica':
+        print('副机 SSR 绑定已取消；主机将在 1 分钟内自动同步取消绑定（用户和流量数据未删除）。')
+    else:
+        print('绑定已取消；SSR 用户和流量数据未删除。')
 
 
 def status_report():
@@ -876,7 +940,7 @@ def main():
         elif cmd == 'snapshot': snapshot()
         elif cmd == 'merge-traffic': merge_traffic()
         elif cmd == 'reset-traffic':
-            if not sys.stdin.isatty():
+            if config().get('role') == 'replica' and not sys.stdin.isatty():
                 verify_replica_master('重置流量')
             reset_traffic_cmd()
         elif cmd == 'status': status_cmd()
@@ -887,7 +951,7 @@ def main():
         elif cmd == 'watch-check': watch_check()
         elif cmd == 'upgrade': upgrade()
         elif cmd == 'unbind-peer':
-            verify_replica_master('取消绑定')
+            verify_unbind_peer()
             apply_peer_unbind()
         else: raise RuntimeError('用法: ssr2vps [menu|push|apply-config|snapshot|merge-traffic|reset-traffic|upgrade]')
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, RuntimeError) as e:
@@ -1001,8 +1065,7 @@ def peer_status():
     except (OSError, subprocess.CalledProcessError):
         return
     if result != 'replica':
-        disable_units()
-        CONFIG.unlink(missing_ok=True)
+        apply_peer_unbind()
         print('检测到副机已取消绑定，主机同步也已取消。')
 
 
@@ -1062,6 +1125,32 @@ def verify_replica_master(action='同步'):
     if bound_master and caller != bound_master:
         raise RuntimeError('拒绝来自非绑定主机 %s 的%s请求（当前仅接受主机 %s）' %
                            (caller, action, bound_master))
+
+
+def verify_unbind_peer():
+    """双向解绑校验：允许当前绑定的主机解绑副机，也允许当前绑定的副机通知主机解绑。"""
+    caller = ssh_client_ip()
+    if not caller:
+        return
+    c = config()
+    role = c.get('role', 'unbound')
+    if role == 'replica':
+        bound_master = str(c.get('master_ip') or '').strip()
+        if bound_master and caller != bound_master:
+            raise RuntimeError('拒绝来自非绑定主机 %s 的取消绑定请求（当前仅接受主机 %s）' %
+                               (caller, bound_master))
+    elif role == 'master':
+        peer = str(c.get('peer') or '').strip()
+        peer_host = peer.split('@', 1)[1] if '@' in peer else peer
+        if peer_host and caller != peer_host:
+            try:
+                import socket
+                resolved = {info[4][0] for info in socket.getaddrinfo(peer_host, None)}
+            except OSError:
+                resolved = set()
+            if caller not in resolved:
+                raise RuntimeError('拒绝来自非绑定副机 %s 的取消绑定请求（当前副机为 %s）' %
+                                   (caller, peer_host))
 
 
 def status_cmd():
@@ -1597,8 +1686,7 @@ def _sync_and_push(force=False, remote_tables=None, reset_inbounds=None, reset_c
             remote_obj = json.loads(remote_raw)
             remote_role = remote_obj.get('role')
             if remote_role is not None and remote_role != 'replica':
-                disable_units()
-                CONFIG.unlink(missing_ok=True)
+                apply_peer_unbind()
                 print('检测到副机已取消绑定，主机同步也已取消。')
                 return False, {}
             remote_tables = remote_obj.get('tables', {})
@@ -2091,8 +2179,7 @@ def merge_traffic():
             remote_obj = json.loads(remote_raw)
             remote_role = remote_obj.get('role')
             if remote_role is not None and remote_role != 'replica':
-                disable_units()
-                CONFIG.unlink(missing_ok=True)
+                apply_peer_unbind()
                 print('检测到副机已取消绑定，主机同步也已取消。')
                 return
             remote = remote_obj.get('tables', {})
@@ -2205,13 +2292,30 @@ def unbind():
     if os.geteuid() != 0:
         raise RuntimeError('请使用 root 运行')
     c = config()
+    notified = False
     if c.get('role') == 'master' and c.get('peer'):
         try:
             ssh(c['peer'], BIN + ' unbind-peer')
+            notified = True
         except (OSError, subprocess.CalledProcessError):
             print('无法联系副机；主机本地绑定仍会取消。', file=sys.stderr)
+    elif c.get('role') == 'replica' and c.get('master_ip'):
+        try:
+            subprocess.run(
+                ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=4',
+                 'root@' + c['master_ip'], BIN + ' unbind-peer'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+            )
+            notified = True
+        except (OSError, subprocess.CalledProcessError):
+            pass
     apply_peer_unbind()
-    print('绑定已取消；x-ui 数据库未删除。')
+    if notified:
+        print('主副机 XUI 绑定已同步取消；x-ui 数据库未删除。')
+    elif c.get('role') == 'replica':
+        print('副机 XUI 绑定已取消；主机将在 30 秒内自动同步取消绑定（x-ui 数据库未删除）。')
+    else:
+        print('绑定已取消；x-ui 数据库未删除。')
 
 
 def status_report():
@@ -2322,7 +2426,7 @@ def main():
         elif cmd == 'snapshot': snapshot()
         elif cmd == 'merge-traffic': merge_traffic()
         elif cmd == 'reset-traffic':
-            if not sys.stdin.isatty():
+            if config().get('role') == 'replica' and not sys.stdin.isatty():
                 verify_replica_master('重置流量')
             reset_traffic_cmd()
         elif cmd == 'repair': repair_cmd()
@@ -2332,7 +2436,7 @@ def main():
         elif cmd == 'set-interval': set_interval()
         elif cmd == 'register-master-ip': register_master_ip(force='--force' in sys.argv[2:])
         elif cmd == 'unbind-peer':
-            verify_replica_master('取消绑定')
+            verify_unbind_peer()
             apply_peer_unbind()
         else: raise RuntimeError('用法: xui2vps [menu|push|watch-check|apply-config|snapshot|merge-traffic|reset-traffic|repair|upgrade]')
     except (OSError, ValueError, KeyError, sqlite3.Error,
@@ -2351,7 +2455,7 @@ rm -f "$tmp"
 trap - EXIT HUP INT TERM
 
 if [ "${1:-}" = "--upgrade" ] || [ "${1:-}" = "upgrade" ]; then
-    printf '\n开始升级 sx2vps 至 v1.1.1 ...\n'
+    printf '\n开始升级 sx2vps 至 v1.1.2 ...\n'
     /usr/local/bin/ssr2vps upgrade
     /usr/local/bin/xui2vps upgrade
     printf '\n当前同步状态：\n'
@@ -2364,7 +2468,7 @@ fi
 printf '\n当前同步状态：\n'
 /usr/local/bin/ssr2vps status-report
 /usr/local/bin/xui2vps status-report
-printf '\n主菜单 v1.1.1：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
+printf '\n主菜单 v1.1.2：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
 IFS= read -r choice || choice=
 case "$choice" in
     1) exec /usr/local/bin/ssr2vps menu ;;
