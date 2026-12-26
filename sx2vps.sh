@@ -262,7 +262,44 @@ def reset_traffic():
         print('重置副机 SSR 流量失败：%s' % e, file=sys.stderr)
 
 
-def sync_bin_to_peer(peer, force=False):
+def ssh_client_ip():
+    fields = os.environ.get('SSH_CONNECTION', '').split()
+    if len(fields) >= 4:
+        try:
+            return str(ipaddress.ip_address(fields[0]))
+        except ValueError:
+            return ''
+    return ''
+
+
+def verify_replica_master(action='同步'):
+    """副机通过 SSH 被调用时，强制校验来源 IP 是否与当前绑定的 master_ip 一致，防止未解绑的旧主机覆盖数据。"""
+    caller = ssh_client_ip()
+    if not caller:
+        return
+    c = config()
+    if c.get('role') != 'replica':
+        raise RuntimeError('当前主机并非副机角色（当前状态：%s），拒绝来自 %s 的%s请求' %
+                           (c.get('role', 'unbound'), caller, action))
+    bound_master = str(c.get('master_ip') or '').strip()
+    if bound_master and caller != bound_master:
+        raise RuntimeError('拒绝来自非绑定主机 %s 的%s请求（当前仅接受主机 %s）' %
+                           (caller, action, bound_master))
+
+
+def status_cmd():
+    c = config()
+    role = c.get('role', 'unbound')
+    caller = ssh_client_ip()
+    if role == 'replica' and caller:
+        bound_master = str(c.get('master_ip') or '').strip()
+        if bound_master and caller != bound_master:
+            print('unbound')
+            return
+    print(role)
+
+
+def sync_bin_to_peer(peer, force=False, allow_rebind=False):
     bin_path = Path(BIN)
     if not bin_path.is_file():
         return
@@ -274,7 +311,15 @@ def sync_bin_to_peer(peer, force=False):
                 return
         except OSError:
             pass
-    cmd = 'cat > {0}.tmp && chmod 0755 {0}.tmp && mv -f {0}.tmp {0}'.format(BIN)
+    guard = (
+        "python3 -c \"import json,os,sys; "
+        "p='{0}'; c=json.load(open(p)) if os.path.exists(p) else {{}}; "
+        "m=str(c.get('master_ip') or '').strip(); "
+        "f=os.environ.get('SSH_CONNECTION','').split(); "
+        "ip=f[0] if f else ''; "
+        "sys.exit(1 if (not {1} and c.get('role')=='replica' and m and ip and ip!=m) else 0)\""
+    ).format(str(CONFIG), 'True' if allow_rebind else 'False')
+    cmd = '{0} && cat > {1}.tmp && chmod 0755 {1}.tmp && mv -f {1}.tmp {1}'.format(guard, BIN)
     try:
         ssh(peer, cmd, stdin=raw)
         atomic_write(PEER_BIN_STATE, (tag + '\n').encode())
@@ -288,7 +333,11 @@ def reset_peer_traffic(peer):
     try:
         ssh(peer, BIN + ' reset-traffic')
         return
-    except (OSError, subprocess.CalledProcessError):
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or b'').decode('utf-8', 'ignore')
+        if '拒绝来自非绑定主机' in err or '并非副机角色' in err:
+            raise
+    except OSError:
         pass
     py_cmd = (
         "python3 -c \""
@@ -528,6 +577,7 @@ def watch_check():
 
 
 def apply_config():
+    verify_replica_master('配置覆盖')
     payload = json.load(sys.stdin)
     incoming = rows(payload['mudb'])
     reset_users = set(payload.get('reset_users') or [])
@@ -569,6 +619,7 @@ def apply_config():
 
 
 def snapshot():
+    verify_replica_master('拉取流量快照')
     if not MUD.is_file():
         raise RuntimeError('找不到副机 mudb.json')
     raw = MUD.read_bytes()
@@ -666,7 +717,11 @@ def upgrade():
         print('SSR：未配置为主机，已更新本地程序。')
         return
     install_units(preserve_interval=True)
-    sync_bin_to_peer(c['peer'], force=True)
+    sync_bin_to_peer(c['peer'], force=True, allow_rebind=False)
+    try:
+        ssh(c['peer'], BIN + ' register-master-ip')
+    except (OSError, subprocess.CalledProcessError):
+        pass
     push(force_restart=True)
     print('SSR：主机与副机已升级并完成全量配置和到期时间同步。')
 
@@ -689,12 +744,13 @@ def setup(role):
         install_units()
         for p in (STATE / 'ledger.json', WATCH_STATE, MASTER_TRAFFIC_STATE, PEER_BIN_STATE):
             p.unlink(missing_ok=True)
+        sync_bin_to_peer(peer, force=True, allow_rebind=True)
+        try:
+            ssh(peer, BIN + ' register-master-ip --force')
+        except (OSError, subprocess.CalledProcessError):
+            print('无法在副机登记当前主机 IP。', file=sys.stderr)
         reset_peer_traffic(peer)
         push(force_restart=True)
-        try:
-            ssh(peer, BIN + ' register-master-ip')
-        except (OSError, subprocess.CalledProcessError):
-            print('无法获取副机看到的主机 IP。', file=sys.stderr)
         print('主机已设置完成，副机流量计数已恢复为 0。')
     else:
         disable_units()
@@ -748,18 +804,20 @@ def status_report():
         pass
 
 
-def register_master_ip():
+def register_master_ip(force=False):
     c = config()
     if c.get('role') != 'replica':
         return
-    fields = os.environ.get('SSH_CONNECTION', '').split()
-    if len(fields) >= 4:
-        try:
-            c['master_ip'] = str(ipaddress.ip_address(fields[0]))
-        except ValueError:
-            return
+    caller = ssh_client_ip()
+    if not caller:
+        return
+    bound = str(c.get('master_ip') or '').strip()
+    if bound and bound != caller and not force:
+        return
+    if bound != caller:
+        c['master_ip'] = caller
         save_config(c)
-        print(c['master_ip'])
+    print(c['master_ip'])
 
 
 def set_interval():
@@ -817,15 +875,20 @@ def main():
         elif cmd == 'apply-config': apply_config()
         elif cmd == 'snapshot': snapshot()
         elif cmd == 'merge-traffic': merge_traffic()
-        elif cmd == 'reset-traffic': reset_traffic_cmd()
-        elif cmd == 'status': print(config().get('role', 'unbound'))
+        elif cmd == 'reset-traffic':
+            if not sys.stdin.isatty():
+                verify_replica_master('重置流量')
+            reset_traffic_cmd()
+        elif cmd == 'status': status_cmd()
         elif cmd == 'status-report': status_report()
         elif cmd == 'set-interval': set_interval()
-        elif cmd == 'register-master-ip': register_master_ip()
+        elif cmd == 'register-master-ip': register_master_ip(force='--force' in sys.argv[2:])
         elif cmd == 'peer-status': peer_status()
         elif cmd == 'watch-check': watch_check()
         elif cmd == 'upgrade': upgrade()
-        elif cmd == 'unbind-peer': apply_peer_unbind()
+        elif cmd == 'unbind-peer':
+            verify_replica_master('取消绑定')
+            apply_peer_unbind()
         else: raise RuntimeError('用法: ssr2vps [menu|push|apply-config|snapshot|merge-traffic|reset-traffic|upgrade]')
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, RuntimeError) as e:
         print('错误: ' + str(e), file=sys.stderr)
@@ -976,7 +1039,44 @@ def reset_traffic():
         print('重置副机 x-ui 流量失败：%s' % e, file=sys.stderr)
 
 
-def sync_bin_to_peer(peer, force=False):
+def ssh_client_ip():
+    fields = os.environ.get('SSH_CONNECTION', '').split()
+    if len(fields) >= 4:
+        try:
+            return str(ipaddress.ip_address(fields[0]))
+        except ValueError:
+            return ''
+    return ''
+
+
+def verify_replica_master(action='同步'):
+    """副机通过 SSH 被调用时，强制校验来源 IP 是否与当前绑定的 master_ip 一致，防止未解绑的旧主机覆盖数据。"""
+    caller = ssh_client_ip()
+    if not caller:
+        return
+    c = config()
+    if c.get('role') != 'replica':
+        raise RuntimeError('当前主机并非副机角色（当前状态：%s），拒绝来自 %s 的%s请求' %
+                           (c.get('role', 'unbound'), caller, action))
+    bound_master = str(c.get('master_ip') or '').strip()
+    if bound_master and caller != bound_master:
+        raise RuntimeError('拒绝来自非绑定主机 %s 的%s请求（当前仅接受主机 %s）' %
+                           (caller, action, bound_master))
+
+
+def status_cmd():
+    c = config()
+    role = c.get('role', 'unbound')
+    caller = ssh_client_ip()
+    if role == 'replica' and caller:
+        bound_master = str(c.get('master_ip') or '').strip()
+        if bound_master and caller != bound_master:
+            print('unbound')
+            return
+    print(role)
+
+
+def sync_bin_to_peer(peer, force=False, allow_rebind=False):
     bin_path = Path(BIN)
     if not bin_path.is_file():
         return
@@ -988,7 +1088,15 @@ def sync_bin_to_peer(peer, force=False):
                 return
         except OSError:
             pass
-    cmd = 'cat > {0}.tmp && chmod 0755 {0}.tmp && mv -f {0}.tmp {0}'.format(BIN)
+    guard = (
+        "python3 -c \"import json,os,sys; "
+        "p='{0}'; c=json.load(open(p)) if os.path.exists(p) else {{}}; "
+        "m=str(c.get('master_ip') or '').strip(); "
+        "f=os.environ.get('SSH_CONNECTION','').split(); "
+        "ip=f[0] if f else ''; "
+        "sys.exit(1 if (not {1} and c.get('role')=='replica' and m and ip and ip!=m) else 0)\""
+    ).format(str(CONFIG), 'True' if allow_rebind else 'False')
+    cmd = '{0} && cat > {1}.tmp && chmod 0755 {1}.tmp && mv -f {1}.tmp {1}'.format(guard, BIN)
     try:
         ssh(peer, cmd, stdin=raw)
         atomic_write(PEER_BIN_STATE, (tag + '\n').encode())
@@ -1001,7 +1109,11 @@ def reset_peer_traffic(peer):
     sync_bin_to_peer(peer, force=False)
     try:
         ssh(peer, BIN + ' reset-traffic')
-    except (OSError, subprocess.CalledProcessError):
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or b'').decode('utf-8', 'ignore')
+        if '拒绝来自非绑定主机' in err or '并非副机角色' in err:
+            raise
+    except OSError:
         pass
 
 
@@ -1620,6 +1732,7 @@ def config_signature(payload):
 
 
 def apply_config():
+    verify_replica_master('配置覆盖')
     payload = json.load(sys.stdin)
     incoming = payload.get('tables', {})
     columns = payload.get('columns', {})
@@ -1708,8 +1821,14 @@ def apply_config():
 
 
 def snapshot():
+    c = config()
+    caller = ssh_client_ip()
+    bound_master = str(c.get('master_ip') or '').strip()
+    if c.get('role') == 'replica' and caller and bound_master and caller != bound_master:
+        print(json.dumps({'role': 'unbound', 'tables': {}, 'columns': {}}, separators=(',', ':')))
+        return
     payload = database_snapshot()
-    payload['role'] = config().get('role', 'unbound')
+    payload['role'] = c.get('role', 'unbound')
     print(json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 
 
@@ -2038,7 +2157,11 @@ def upgrade():
         print('XUI：未配置为主机，已更新本地程序。')
         return
     install_units(preserve_interval=True)
-    sync_bin_to_peer(c['peer'], force=True)
+    sync_bin_to_peer(c['peer'], force=True, allow_rebind=False)
+    try:
+        ssh(c['peer'], BIN + ' register-master-ip')
+    except (OSError, subprocess.CalledProcessError):
+        pass
     push(force=True)
     print('XUI：主机与副机已升级并完成全量配置同步。')
 
@@ -2068,12 +2191,13 @@ def setup(role):
     for p in (STATE / 'last_sync.json', STATE / 'config.sha256', STATE / 'ledger.json',
               MASTER_TRAFFIC_STATE, PEER_BIN_STATE):
         p.unlink(missing_ok=True)
+    sync_bin_to_peer(peer, force=True, allow_rebind=True)
+    try:
+        ssh(peer, BIN + ' register-master-ip --force')
+    except (OSError, subprocess.CalledProcessError):
+        print('无法在副机登记当前主机 IP。', file=sys.stderr)
     reset_peer_traffic(peer)
     push(force=True)
-    try:
-        ssh(peer, BIN + ' register-master-ip')
-    except (OSError, subprocess.CalledProcessError):
-        print('无法获取副机看到的主机 IP。', file=sys.stderr)
     print('主机已设置完成，副机流量计数已恢复为 0。')
 
 
@@ -2122,18 +2246,20 @@ def status_report():
         pass
 
 
-def register_master_ip():
+def register_master_ip(force=False):
     c = config()
     if c.get('role') != 'replica':
         return
-    fields = os.environ.get('SSH_CONNECTION', '').split()
-    if len(fields) >= 4:
-        try:
-            c['master_ip'] = str(ipaddress.ip_address(fields[0]))
-        except ValueError:
-            return
+    caller = ssh_client_ip()
+    if not caller:
+        return
+    bound = str(c.get('master_ip') or '').strip()
+    if bound and bound != caller and not force:
+        return
+    if bound != caller:
+        c['master_ip'] = caller
         save_config(c)
-        print(c['master_ip'])
+    print(c['master_ip'])
 
 
 def set_interval():
@@ -2195,14 +2321,19 @@ def main():
         elif cmd == 'apply-config': apply_config()
         elif cmd == 'snapshot': snapshot()
         elif cmd == 'merge-traffic': merge_traffic()
-        elif cmd == 'reset-traffic': reset_traffic_cmd()
+        elif cmd == 'reset-traffic':
+            if not sys.stdin.isatty():
+                verify_replica_master('重置流量')
+            reset_traffic_cmd()
         elif cmd == 'repair': repair_cmd()
         elif cmd == 'upgrade': upgrade()
-        elif cmd == 'status': print(config().get('role', 'unbound'))
+        elif cmd == 'status': status_cmd()
         elif cmd == 'status-report': status_report()
         elif cmd == 'set-interval': set_interval()
-        elif cmd == 'register-master-ip': register_master_ip()
-        elif cmd == 'unbind-peer': apply_peer_unbind()
+        elif cmd == 'register-master-ip': register_master_ip(force='--force' in sys.argv[2:])
+        elif cmd == 'unbind-peer':
+            verify_replica_master('取消绑定')
+            apply_peer_unbind()
         else: raise RuntimeError('用法: xui2vps [menu|push|watch-check|apply-config|snapshot|merge-traffic|reset-traffic|repair|upgrade]')
     except (OSError, ValueError, KeyError, sqlite3.Error,
             subprocess.CalledProcessError, RuntimeError) as e:
@@ -2220,7 +2351,7 @@ rm -f "$tmp"
 trap - EXIT HUP INT TERM
 
 if [ "${1:-}" = "--upgrade" ] || [ "${1:-}" = "upgrade" ]; then
-    printf '\n开始升级 sx2vps 至 v1.1.0 ...\n'
+    printf '\n开始升级 sx2vps 至 v1.1.1 ...\n'
     /usr/local/bin/ssr2vps upgrade
     /usr/local/bin/xui2vps upgrade
     printf '\n当前同步状态：\n'
@@ -2233,7 +2364,7 @@ fi
 printf '\n当前同步状态：\n'
 /usr/local/bin/ssr2vps status-report
 /usr/local/bin/xui2vps status-report
-printf '\n主菜单 v1.1.0：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
+printf '\n主菜单 v1.1.1：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
 IFS= read -r choice || choice=
 case "$choice" in
     1) exec /usr/local/bin/ssr2vps menu ;;
