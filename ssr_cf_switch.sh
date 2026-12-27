@@ -501,8 +501,52 @@ sync_file_to_target() {
   echo "${label} 已同步到：root@${TARGET_IP}:${source_file}（端口：${port}）"
 }
 
+is_local_machine_ip() {
+  local ip="${1:-}"
+  [ -z "$ip" ] && return 0
+  [ "$ip" = "127.0.0.1" ] || [ "$ip" = "::1" ] && return 0
+  if command -v ip >/dev/null 2>&1; then
+    ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$ip" && return 0
+  fi
+  if command -v hostname >/dev/null 2>&1; then
+    hostname -I 2>/dev/null | tr ' ' '\n' | grep -Fxq "$ip" && return 0
+  fi
+  return 1
+}
+
+run_on_node() {
+  local host="$1" port="$2" script_body="$3"
+  shift 3
+  if is_local_machine_ip "$host"; then
+    bash -s -- "$@" <<< "$script_body"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=15 -p "${port:-22}" "root@${host}" bash -s -- "$@" <<< "$script_body"
+  fi
+}
+
+pull_from_node() {
+  local host="$1" port="$2" src_path="$3" dst_path="$4"
+  if is_local_machine_ip "$host"; then
+    [ -e "$src_path" ] || { echo "源文件不存在：$src_path" >&2; return 1; }
+    rsync -a --numeric-ids "$src_path" "$dst_path"
+  else
+    rsync -a --numeric-ids -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -p ${port:-22}" "root@${host}:${src_path}" "$dst_path"
+  fi
+}
+
+push_to_node() {
+  local host="$1" port="$2" src_path="$3" dst_path="$4"
+  if is_local_machine_ip "$host"; then
+    mkdir -p "$(dirname "$dst_path")"
+    rsync -a --numeric-ids "$src_path" "$dst_path"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=15 -p "${port:-22}" "root@${host}" "mkdir -p $(printf '%q' "$(dirname "$dst_path")")"
+    rsync -a --numeric-ids -e "ssh -o BatchMode=yes -o ConnectTimeout=15 -p ${port:-22}" "$src_path" "root@${host}:${dst_path}"
+  fi
+}
+
 restore_ssr_iptables_ports() {
-  local direction="$1" mudb="$2" port="${TARGET_PORT:-22}" remote="root@${TARGET_IP}" cmd
+  local dst_host="$1" dst_port="$2" mudb="$3" cmd
   read -r -d '' cmd <<'EOF' || true
 command -v iptables >/dev/null 2>&1 || exit 0
 [ -f "$1" ] || exit 0
@@ -519,46 +563,124 @@ for p in $(python3 -c 'import json,sys;print(" ".join(sorted({str(u["port"]) for
 done
 command -v iptables-save >/dev/null 2>&1 && iptables-save > /etc/iptables.up.rules
 EOF
-  if [ "$direction" = "out" ]; then
-    ssh -p "$port" "$remote" bash -s -- "$mudb" <<< "$cmd"
-  else
-    bash -s -- "$mudb" <<< "$cmd"
-  fi
+  run_on_node "$dst_host" "$dst_port" "$cmd" "$mudb"
+}
+
+stop_ssr_on_node() {
+  local host="$1" port="$2" cmd
+  read -r -d '' cmd <<'EOF' || true
+if [ -f /etc/systemd/system/ssr-bash-python.service ] || [ -f /lib/systemd/system/ssr-bash-python.service ] || [ -f /usr/lib/systemd/system/ssr-bash-python.service ]; then
+  systemctl stop ssr-bash-python.service >/dev/null 2>&1 || true
+fi
+[ -f /usr/local/shadowsocksr/stop.sh ] && bash /usr/local/shadowsocksr/stop.sh >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  pgrep -f "server\.py m" >/dev/null 2>&1 || exit 0
+  sleep 0.2
+done
+pkill -TERM -f "server\.py m" >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  pgrep -f "server\.py m" >/dev/null 2>&1 || exit 0
+  sleep 0.2
+done
+pkill -KILL -f "server\.py m" >/dev/null 2>&1 || true
+EOF
+  run_on_node "$host" "$port" "$cmd"
+}
+
+start_ssr_on_node() {
+  local host="$1" port="$2" cmd
+  read -r -d '' cmd <<'EOF' || true
+if [ -f /etc/systemd/system/ssr-bash-python.service ] || [ -f /lib/systemd/system/ssr-bash-python.service ] || [ -f /usr/lib/systemd/system/ssr-bash-python.service ]; then
+  systemctl start ssr-bash-python.service && sleep 0.5 && pgrep -f "server\.py m" >/dev/null 2>&1 && exit 0
+fi
+if [ -f /usr/local/shadowsocksr/logrun.sh ]; then
+  bash /usr/local/shadowsocksr/logrun.sh >/dev/null 2>&1 && sleep 0.5 && pgrep -f "server\.py m" >/dev/null 2>&1 && exit 0
+fi
+systemctl restart ssr-bash-python.service >/dev/null 2>&1 || true
+EOF
+  run_on_node "$host" "$port" "$cmd"
 }
 
 sync_data() {
-  local direction="$1" port="${TARGET_PORT:-22}" remote="root@${TARGET_IP}"
-  local -a paths
-  case "${TRANSFER_MODE:-ssr}" in
-    ssr) paths=("$SSR_FILE" "$TIMELIMIT_FILE") ;;
-    xui) paths=("/etc/x-ui/") ;;
-    both) paths=("$SSR_FILE" "$TIMELIMIT_FILE" "/etc/x-ui/") ;;
-    *) echo "未知数据转移模式：${TRANSFER_MODE}" >&2; return 1 ;;
-  esac
+  local direction="$1"
+  local a_host="${LOCAL_IP:-}" a_port="${LOCAL_SSH_PORT:-22}"
+  local b_host="${TARGET_IP}" b_port="${TARGET_PORT:-22}"
+  local src_host src_port dst_host dst_port mode="${TRANSFER_MODE:-ssr}"
+  local stage_dir
+
   if [ "$direction" = "out" ]; then
-    for path in "${paths[@]}"; do
-      [ -e "$path" ] || { echo "待同步路径不存在：$path" >&2; return 1; }
-      rsync -aHAX --numeric-ids -e "ssh -p ${port}" "$path" "${remote}:${path}"
-    done
-    if [ "$TRANSFER_MODE" = "ssr" ] || [ "$TRANSFER_MODE" = "both" ]; then
-      restore_ssr_iptables_ports out "$SSR_FILE"
-      ssh -p "$port" "$remote" "systemctl restart ssr-bash-python.service"
-    fi
-    if [ "$TRANSFER_MODE" = "xui" ] || [ "$TRANSFER_MODE" = "both" ]; then
-      ssh -p "$port" "$remote" "systemctl restart x-ui.service"
-    fi
+    src_host="$a_host"; src_port="$a_port"
+    dst_host="$b_host"; dst_port="$b_port"
   else
-    for path in "${paths[@]}"; do
-      rsync -aHAX --numeric-ids -e "ssh -p ${port}" "${remote}:${path}" "$path"
-    done
-    if [ "$TRANSFER_MODE" = "ssr" ] || [ "$TRANSFER_MODE" = "both" ]; then
-      restore_ssr_iptables_ports back "$SSR_FILE"
-      systemctl restart ssr-bash-python.service
-    fi
-    if [ "$TRANSFER_MODE" = "xui" ] || [ "$TRANSFER_MODE" = "both" ]; then
-      systemctl restart x-ui.service
-    fi
+    src_host="$b_host"; src_port="$b_port"
+    dst_host="$a_host"; dst_port="$a_port"
   fi
+
+  case "$mode" in
+    ssr|xui|both) ;;
+    *) echo "未知数据转移模式：${mode}" >&2; return 1 ;;
+  esac
+
+  stage_dir="$(mktemp -d /tmp/ssr_cf_switch.XXXXXX)"
+  trap 'rm -rf "${stage_dir:-}"' RETURN
+
+  # 1. 同步 SSR (mudb.json + timelimit.db)
+  if [ "$mode" = "ssr" ] || [ "$mode" = "both" ]; then
+    echo "正在同步 SSR 数据：${src_host:-本机} -> ${dst_host:-本机}"
+    pull_from_node "$src_host" "$src_port" "$SSR_FILE" "${stage_dir}/mudb.json"
+    pull_from_node "$src_host" "$src_port" "$TIMELIMIT_FILE" "${stage_dir}/timelimit.db"
+    stop_ssr_on_node "$dst_host" "$dst_port"
+    push_to_node "$dst_host" "$dst_port" "${stage_dir}/mudb.json" "$SSR_FILE"
+    push_to_node "$dst_host" "$dst_port" "${stage_dir}/timelimit.db" "$TIMELIMIT_FILE"
+    restore_ssr_iptables_ports "$dst_host" "$dst_port" "$SSR_FILE"
+    start_ssr_on_node "$dst_host" "$dst_port"
+  fi
+
+  # 2. 同步 X-UI (/etc/x-ui/x-ui.db 在线一致性快照 -> 停目标 x-ui -> 替换并清 WAL -> 启动)
+  if [ "$mode" = "xui" ] || [ "$mode" = "both" ]; then
+    echo "正在同步 X-UI 数据：${src_host:-本机} -> ${dst_host:-本机}"
+    local snap_cmd apply_xui_cmd
+    read -r -d '' snap_cmd <<'EOF' || true
+python3 - <<'PY'
+import os, sqlite3
+src_path = '/etc/x-ui/x-ui.db'
+dst_path = '/tmp/.ssr_cf_switch_xui_snap.db'
+if not os.path.isfile(src_path):
+    raise SystemExit('找不到源机 /etc/x-ui/x-ui.db')
+if os.path.exists(dst_path):
+    os.unlink(dst_path)
+src = sqlite3.connect(src_path, timeout=30)
+dst = sqlite3.connect(dst_path)
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+PY
+EOF
+    run_on_node "$src_host" "$src_port" "$snap_cmd"
+    pull_from_node "$src_host" "$src_port" "/tmp/.ssr_cf_switch_xui_snap.db" "${stage_dir}/x-ui.db"
+    run_on_node "$src_host" "$src_port" "rm -f /tmp/.ssr_cf_switch_xui_snap.db"
+
+    push_to_node "$dst_host" "$dst_port" "${stage_dir}/x-ui.db" "/tmp/.ssr_cf_switch_xui_incoming.db"
+    read -r -d '' apply_xui_cmd <<'EOF' || true
+set -e
+restart_xui() {
+  systemctl start x-ui.service >/dev/null 2>&1 || systemctl restart x-ui.service >/dev/null 2>&1 || true
+}
+trap restart_xui EXIT
+systemctl stop x-ui.service >/dev/null 2>&1 || true
+rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm
+mv -f /tmp/.ssr_cf_switch_xui_incoming.db /etc/x-ui/x-ui.db
+chmod 644 /etc/x-ui/x-ui.db
+systemctl start x-ui.service
+trap - EXIT
+EOF
+    run_on_node "$dst_host" "$dst_port" "$apply_xui_cmd"
+  fi
+
+  rm -rf "$stage_dir"
+  trap - RETURN
 }
 
 run_job() {
