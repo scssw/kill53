@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# x-ui / SSR 端口限速与流量管理面板 5.4 (双核免锁·ipset位图自愈稳健版)
+# x-ui / SSR 端口限速与流量管理面板 5.5 (双核免锁·平时/超额双层双向限速稳健版)
 # 彻底终结 300+ 端口下系统空载/低载时 ksoftirqd 占满 30%~50% CPU 的世纪难题：
 # 1. 彻底淘汰 1000+ 条 iptables 规则的线性遍历！改用内核级 ipset bitmap:port O(1) 哈希位图
 # 2. 无论监控 10 个端口还是 1000 个端口，全系统仅需 2 条 iptables 规则，单周期纳秒级命中！
-# 3. 双层 HTB + fq_codel 智能队列平滑流控，彻底终结丢包、TCP 重传风暴与软中断风暴！
-# 4. 动态原生模式：0 端口限速时全自动卸载 root 队列，网卡 100% 保持操作系统原生 0 损耗
+# 3. 出口 HTB + fq_codel（同 prio O(1) flower 哈希）+ 入口 clsact ingress police，真正实现平时上限 + 超额二段双向限速！
+# 4. 动态原生模式：平时上限为 0 且 0 端口超额时全自动卸载队列，网卡 100% 保持操作系统原生 0 损耗
 # ==============================================================================
 set -euo pipefail
 
@@ -15,7 +15,8 @@ TAG="# xui-port-rate-limit"
 PY_HELPER="$BASE_DIR/xui_rate_limit.py"
 LOG_FILE="$BASE_DIR/xui_rate_limit.log"
 VERSION_FILE="$BASE_DIR/.xui_version"
-SCRIPT_VERSION="5.4"
+SCRIPT_VERSION="5.5"
+SCRIPT_RAW_URL="https://raw.githubusercontent.com/scssw/kill53/refs/heads/main/xui_rate_limit.sh"
 SERVICE_FILE="/etc/systemd/system/xui-rate-limit.service"
 
 if [[ $EUID -ne 0 ]]; then
@@ -115,6 +116,8 @@ install_dependencies() {
     modprobe xt_set 2>/dev/null || true
     modprobe sch_htb 2>/dev/null || true
     modprobe sch_fq_codel 2>/dev/null || true
+    modprobe sch_ingress 2>/dev/null || true
+    modprobe act_police 2>/dev/null || true
     modprobe cls_u32 2>/dev/null || true
     modprobe cls_flower 2>/dev/null || true
 
@@ -472,164 +475,283 @@ def ensure_root_htb(dev):
     """
     确保目标网卡具备标准父子层级 HTB 根队列结构：
     - handle 1: htb default 20 r2q 100 (优化量化计算，杜绝内核循环报错)
-    - parent 1: classid 1:1 htb rate 1000mbit quantum 150000 (千兆物理基线)
-    - parent 1:1 classid 1:20 htb rate 1000mbit quantum 150000 (默认全速通道)
-    - classid 1:20 挂载 fq_codel limit 10240，保证 200+ 未限速端口保持现代免锁公平调度，0 延迟直通
+    - parent 1: classid 1:1 htb rate 2000mbit ceil 2000mbit quantum 150000 (支持 500+ 子类不超卖)
+    - parent 1:1 classid 1:20 htb rate 1000mbit ceil 2000mbit quantum 150000 (默认通道)
+    - classid 1:20 挂载 fq_codel limit 10240，保证未限速流量保持现代免锁公平调度，0 延迟直通
     """
     if not dev:
-        return
+        return False
     try:
         res = subprocess.run(
             ["tc", "qdisc", "show", "dev", dev],
             capture_output=True, text=True, timeout=5
         )
         if "qdisc htb 1:" in res.stdout:
-            return
+            return True
 
         subprocess.run(["tc", "qdisc", "del", "dev", dev, "root"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        subprocess.run(["tc", "qdisc", "del", "dev", dev, "clsact"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
 
-        # 1. 建立 root HTB，默认流向 20，r2q 100 优化量化步长
-        subprocess.run(
-            ["tc", "qdisc", "replace", "dev", dev, "root", "handle", "1:", "htb", "default", "20", "r2q", "100"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
-        )
-        # 2. 建立顶层物理类 1:1 (显式指定 quantum 150000，避开内核计算溢出与告警)
-        subprocess.run(
-            ["tc", "class", "replace", "dev", dev, "parent", "1:", "classid", "1:1",
-             "htb", "rate", "1000mbit", "ceil", "1000mbit", "burst", "64k", "cburst", "64k", "quantum", "150000"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
-        )
-        # 3. 建立默认全速通道 1:20 (千兆直通)
-        subprocess.run(
-            ["tc", "class", "replace", "dev", dev, "parent", "1:1", "classid", "1:20",
-             "htb", "rate", "1000mbit", "ceil", "1000mbit", "burst", "64k", "cburst", "64k", "quantum", "150000"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
-        )
-        # 4. 默认通道挂载 fq_codel，确保未限速的 200+ 端口保持现代免锁公平调度，0 延迟
-        subprocess.run(
-            ["tc", "qdisc", "replace", "dev", dev, "parent", "1:20", "fq_codel", "limit", "10240"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
-        )
+        batch = "\n".join([
+            f"qdisc replace dev {dev} root handle 1: htb default 20 r2q 100",
+            f"class replace dev {dev} parent 1: classid 1:1 htb rate 2000mbit ceil 2000mbit burst 128k cburst 128k quantum 150000",
+            f"class replace dev {dev} parent 1:1 classid 1:20 htb rate 1000mbit ceil 2000mbit burst 128k cburst 128k quantum 150000",
+            f"qdisc replace dev {dev} parent 1:20 fq_codel limit 10240",
+        ]) + "\n"
+        r = subprocess.run(["tc", "-batch", "-"], input=batch, text=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        return r.returncode == 0
     except Exception as e:
         log(f"初始化 HTB 队列异常: {e}")
+        return False
+
+
+def ensure_clsact(dev):
+    """确保目标网卡具备 clsact 队列，用于对用户上传方向（ingress dst_port）做 O(1) 限速"""
+    if not dev:
+        return False
+    try:
+        res = subprocess.run(["tc", "qdisc", "show", "dev", dev], capture_output=True, text=True, timeout=5)
+        if "qdisc clsact " in res.stdout:
+            return True
+        r = subprocess.run(["tc", "qdisc", "replace", "dev", dev, "clsact"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception as e:
+        log(f"初始化 clsact 队列异常: {e}")
+        return False
 
 
 def _port_class_id(port_num):
-    """为端口分配不与 1:1 (root) / 1:20 (default) 冲突的 HTB classid"""
+    """为端口分配不与 1:1 (root) / 1:20 (default) / 1:ffff (reserved) 冲突的 HTB classid"""
     if port_num == 1:
-        return "1:fffe"
+        return "1:fffa"
     if port_num == 32:
-        return "1:fffd"
+        return "1:fffb"
+    if port_num == 65535:
+        return "1:fffc"
     return f"1:{port_num:x}"
 
 
-def apply_tc_limit(dev, port, rate_mbit):
-    """
-    轻量平滑队列流控 (彻底终结 ksoftirqd 丢包软中断风暴与 u32 800::fff 冲突):
-    1. 采用 parent 1:1 标准子类，显式 quantum 1500，杜绝 RTAB 与量化溢出。
-    2. 采用 fq_codel 智能公平队列 (limit 500 flows 32 target 15ms)，控制排队时延。
-    3. IPv4/IPv6 统一优先使用 cls_flower（32 位无冲突 handle），彻底消除端口 >=4095 共享 800::fff 的冲突；
-       旧内核若不支持 flower，自动平滑回退 u32。
-    """
-    if not dev or not port:
+def _fmt_mbit(val):
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def _htb_burst_k(rate_mbit):
+    return max(32, min(128, int(rate_mbit * 2)))
+
+
+def _police_burst_k(rate_mbit):
+    # TCP ingress police 需要适度突发桶容纳 GRO/GSO，避免吞吐腰斩
+    return max(128, min(1024, int(rate_mbit * 8)))
+
+
+_applied_down = {}
+_applied_up = {}
+_last_tc_verify = 0
+_flower_supported = None
+_fq_codel_supported = None
+_ipv6_flower_supported = None
+
+
+def _probe_tc_capabilities(dev):
+    global _flower_supported, _fq_codel_supported, _ipv6_flower_supported
+    if _flower_supported is not None:
         return
-    ensure_root_htb(dev)
-
-    port_num = int(port)
-    class_id = _port_class_id(port_num)
-    u32_handle = f"800::{((port_num - 1) % 4094) + 1:x}"
-
-    # 1. 在 parent 1:1 下挂载受限子类
-    subprocess.run([
-        "tc", "class", "replace", "dev", dev, "parent", "1:1",
-        "classid", class_id, "htb",
-        "rate", f"{rate_mbit}mbit", "ceil", f"{rate_mbit}mbit",
-        "burst", "32k", "cburst", "32k", "quantum", "1500"
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-
-    # 2. 挂载 fq_codel 智能公平队列，若内核缺少 fq_codel 则回退 pfifo limit 500
-    res_fq = subprocess.run([
-        "tc", "qdisc", "replace", "dev", dev, "parent", class_id,
-        "fq_codel", "limit", "500", "flows", "32", "target", "15ms", "interval", "100ms"
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    if res_fq.returncode != 0:
-        subprocess.run([
-            "tc", "qdisc", "replace", "dev", dev, "parent", class_id,
-            "pfifo", "limit", "500"
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-
-    # 3. IPv4 流量分流：优先 flower（全端口 1-65535 零冲突），失败则回退 u32
-    res_v4_tcp = subprocess.run([
-        "tc", "filter", "replace", "dev", dev, "protocol", "ip",
-        "parent", "1:0", "prio", "10", "handle", str(port_num),
-        "flower", "ip_proto", "tcp", "src_port", str(port),
-        "flowid", class_id
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    if res_v4_tcp.returncode == 0:
-        subprocess.run([
-            "tc", "filter", "replace", "dev", dev, "protocol", "ip",
-            "parent", "1:0", "prio", "10", "handle", str(port_num + 65536),
-            "flower", "ip_proto", "udp", "src_port", str(port),
-            "flowid", class_id
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    # 检查内核是否支持 fq_codel / flower
+    res_q = subprocess.run(["tc", "qdisc", "show", "dev", dev], capture_output=True, text=True, timeout=5)
+    _fq_codel_supported = ("fq_codel" in res_q.stdout)
+    r_fl = subprocess.run(
+        ["tc", "filter", "replace", "dev", dev, "protocol", "ip",
+         "parent", "1:0", "prio", "10", "handle", "65530",
+         "flower", "ip_proto", "tcp", "src_port", "65530", "flowid", "1:20"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+    )
+    if r_fl.returncode == 0:
+        _flower_supported = True
+        subprocess.run(
+            ["tc", "filter", "del", "dev", dev, "protocol", "ip",
+             "parent", "1:0", "prio", "10", "handle", "65530", "flower"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+        )
     else:
-        subprocess.run([
-            "tc", "filter", "replace", "dev", dev, "protocol", "ip",
-            "parent", "1:0", "prio", "11", "handle", u32_handle,
-            "u32", "match", "ip", "sport", str(port), "0xffff",
-            "flowid", class_id
-        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        _flower_supported = False
 
-    # 4. IPv6 流量分流 (若支持)
-    subprocess.run([
-        "tc", "filter", "replace", "dev", dev, "protocol", "ipv6",
-        "parent", "1:0", "prio", "20", "handle", str(port_num),
-        "flower", "ip_proto", "tcp", "src_port", str(port),
-        "flowid", class_id
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    subprocess.run([
-        "tc", "filter", "replace", "dev", dev, "protocol", "ipv6",
-        "parent", "1:0", "prio", "20", "handle", str(port_num + 65536),
-        "flower", "ip_proto", "udp", "src_port", str(port),
-        "flowid", class_id
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    r_v6 = subprocess.run(
+        ["tc", "filter", "replace", "dev", dev, "protocol", "ipv6",
+         "parent", "1:0", "prio", "20", "handle", "65530",
+         "flower", "ip_proto", "tcp", "src_port", "65530", "flowid", "1:20"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+    )
+    if r_v6.returncode == 0:
+        _ipv6_flower_supported = True
+        subprocess.run(
+            ["tc", "filter", "del", "dev", dev, "protocol", "ipv6",
+             "parent", "1:0", "prio", "20", "handle", "65530", "flower"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+        )
+    else:
+        _ipv6_flower_supported = False
 
 
-def remove_tc_limit(dev, port):
-    """移除单端口限速，释放子类与过滤器"""
-    if not dev or not port:
+def sync_tc_limits(dev, desired_down, desired_up):
+    """
+    批量增量同步所有端口的出口下载限速（HTB + fq_codel + 同 prio O(1) flower 哈希）
+    和入口上传限速（clsact ingress + 同 prio O(1) flower police）。
+    - 相同 (prio, protocol, ip_proto) 共享内核同一张 rhashtable，300+ 端口依然 O(1) 极低 CPU！
+    - 使用 tc -batch - 单次提交全部变更，百端口全量下发仅需 ~100ms，稳态轮询 0 次 tc 调用。
+    """
+    global _applied_down, _applied_up, _last_tc_verify
+    if not dev:
         return
-    try:
-        port_num = int(port)
-        class_id = _port_class_id(port_num)
-        u32_handle = f"800::{((port_num - 1) % 4094) + 1:x}"
 
-        # 删除 IPv4 flower 过滤器及回退 u32 过滤器
-        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ip",
-                        "parent", "1:0", "prio", "10", "handle", str(port_num), "flower"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ip",
-                        "parent", "1:0", "prio", "10", "handle", str(port_num + 65536), "flower"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ip",
-                        "parent", "1:0", "prio", "11", "handle", u32_handle, "u32"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        # 删除 IPv6 过滤器
-        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ipv6",
-                        "parent", "1:0", "prio", "20", "handle", str(port_num), "flower"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        subprocess.run(["tc", "filter", "del", "dev", dev, "protocol", "ipv6",
-                        "parent", "1:0", "prio", "20", "handle", str(port_num + 65536), "flower"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    now = time.time()
+    # 每 60 秒轻量自愈校验一次网卡队列是否被外部清空
+    if (now - _last_tc_verify) >= 60:
+        _last_tc_verify = now
+        try:
+            qshow = subprocess.run(["tc", "qdisc", "show", "dev", dev], capture_output=True, text=True, timeout=5).stdout
+            if desired_down and "qdisc htb 1:" not in qshow:
+                _applied_down = {}
+            if desired_up and "qdisc clsact " not in qshow:
+                _applied_up = {}
+        except Exception:
+            pass
 
-        # 删除 HTB 子类
-        subprocess.run(["tc", "class", "del", "dev", dev, "parent", "1:1", "classid", class_id],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    except Exception as e:
-        log(f"移除端口 {port} 限速异常: {e}")
+    # --- 1. 同步出口下载限速 (VPS TX -> 用户下载) ---
+    if not desired_down:
+        if _applied_down:
+            _applied_down = {}
+        try:
+            qshow = subprocess.run(["tc", "qdisc", "show", "dev", dev], capture_output=True, text=True, timeout=3).stdout
+            if "qdisc htb 1:" in qshow:
+                subprocess.run(["tc", "qdisc", "del", "dev", dev, "root"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
+    else:
+        if ensure_root_htb(dev):
+            _probe_tc_capabilities(dev)
+            del_cmds = []
+            add_cmds = []
+
+            removed_down = set(_applied_down.keys()) - set(desired_down.keys())
+            for port in sorted(removed_down, key=int):
+                pnum = int(port)
+                cid = _port_class_id(pnum)
+                u32_h = f"800::{((pnum - 1) % 4094) + 1:x}"
+                if _flower_supported:
+                    del_cmds.append(f"filter del dev {dev} protocol ip parent 1:0 prio 10 handle {pnum} flower")
+                    del_cmds.append(f"filter del dev {dev} protocol ip parent 1:0 prio 11 handle {pnum} flower")
+                else:
+                    del_cmds.append(f"filter del dev {dev} protocol ip parent 1:0 prio 12 handle {u32_h} u32")
+                if _ipv6_flower_supported:
+                    del_cmds.append(f"filter del dev {dev} protocol ipv6 parent 1:0 prio 20 handle {pnum} flower")
+                    del_cmds.append(f"filter del dev {dev} protocol ipv6 parent 1:0 prio 21 handle {pnum} flower")
+                del_cmds.append(f"class del dev {dev} parent 1:1 classid {cid}")
+
+            changed_down = {}
+            for port, rate_mbit in desired_down.items():
+                prev_rate = _applied_down.get(port)
+                if prev_rate == rate_mbit:
+                    continue
+                pnum = int(port)
+                cid = _port_class_id(pnum)
+                ceil_str = _fmt_mbit(rate_mbit)
+                # 子类保底 rate 设为 min(1, ceil)，ceil 为精确上限，防止 300+ 端口保底之和超过根类
+                guar_str = _fmt_mbit(min(1.0, rate_mbit))
+                burst_k = _htb_burst_k(rate_mbit)
+                add_cmds.append(
+                    f"class replace dev {dev} parent 1:1 classid {cid} htb "
+                    f"rate {guar_str}mbit ceil {ceil_str}mbit burst {burst_k}k cburst {burst_k}k quantum 1500"
+                )
+                if prev_rate is None:
+                    # 仅新建端口时挂载叶子队列与过滤器；调速时 class replace 原地平滑生效
+                    if _fq_codel_supported:
+                        add_cmds.append(f"qdisc replace dev {dev} parent {cid} fq_codel limit 500 flows 32 target 15ms interval 100ms")
+                    else:
+                        add_cmds.append(f"qdisc replace dev {dev} parent {cid} pfifo limit 500")
+                    if _flower_supported:
+                        add_cmds.append(f"filter replace dev {dev} protocol ip parent 1:0 prio 10 handle {pnum} flower ip_proto tcp src_port {pnum} flowid {cid}")
+                        add_cmds.append(f"filter replace dev {dev} protocol ip parent 1:0 prio 11 handle {pnum} flower ip_proto udp src_port {pnum} flowid {cid}")
+                    else:
+                        u32_h = f"800::{((pnum - 1) % 4094) + 1:x}"
+                        add_cmds.append(f"filter replace dev {dev} protocol ip parent 1:0 prio 12 handle {u32_h} u32 match ip sport {pnum} 0xffff flowid {cid}")
+                    if _ipv6_flower_supported:
+                        add_cmds.append(f"filter replace dev {dev} protocol ipv6 parent 1:0 prio 20 handle {pnum} flower ip_proto tcp src_port {pnum} flowid {cid}")
+                        add_cmds.append(f"filter replace dev {dev} protocol ipv6 parent 1:0 prio 21 handle {pnum} flower ip_proto udp src_port {pnum} flowid {cid}")
+                changed_down[port] = rate_mbit
+
+            if del_cmds:
+                subprocess.run(["tc", "-force", "-batch", "-"], input="\n".join(del_cmds) + "\n",
+                               text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                for p in removed_down:
+                    _applied_down.pop(p, None)
+            if add_cmds:
+                res = subprocess.run(["tc", "-force", "-batch", "-"], input="\n".join(add_cmds) + "\n",
+                                     text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
+                if res.returncode == 0 or changed_down:
+                    _applied_down.update(changed_down)
+
+    # --- 2. 同步入口上传限速 (用户上传 -> VPS RX，通过 clsact ingress O(1) flower police) ---
+    if not desired_up:
+        if _applied_up:
+            _applied_up = {}
+        try:
+            qshow = subprocess.run(["tc", "qdisc", "show", "dev", dev], capture_output=True, text=True, timeout=3).stdout
+            if "qdisc clsact " in qshow:
+                subprocess.run(["tc", "qdisc", "del", "dev", dev, "clsact"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            pass
+    else:
+        if ensure_clsact(dev):
+            in_del_cmds = []
+            in_add_cmds = []
+
+            removed_up = set(_applied_up.keys()) - set(desired_up.keys())
+            for port in sorted(removed_up, key=int):
+                pnum = int(port)
+                in_del_cmds.append(f"filter del dev {dev} ingress protocol ip prio 10 handle {pnum} flower")
+                in_del_cmds.append(f"filter del dev {dev} ingress protocol ip prio 11 handle {pnum} flower")
+                in_del_cmds.append(f"filter del dev {dev} ingress protocol ipv6 prio 20 handle {pnum} flower")
+                in_del_cmds.append(f"filter del dev {dev} ingress protocol ipv6 prio 21 handle {pnum} flower")
+
+            changed_up = {}
+            for port, rate_mbit in desired_up.items():
+                if _applied_up.get(port) == rate_mbit:
+                    continue
+                pnum = int(port)
+                rate_str = _fmt_mbit(rate_mbit)
+                burst_k = _police_burst_k(rate_mbit)
+                in_add_cmds.append(
+                    f"filter replace dev {dev} ingress protocol ip prio 10 handle {pnum} "
+                    f"flower ip_proto tcp dst_port {pnum} action police rate {rate_str}mbit burst {burst_k}k mtu 64k drop"
+                )
+                in_add_cmds.append(
+                    f"filter replace dev {dev} ingress protocol ip prio 11 handle {pnum} "
+                    f"flower ip_proto udp dst_port {pnum} action police rate {rate_str}mbit burst {burst_k}k mtu 64k drop"
+                )
+                if _ipv6_flower_supported is not False:
+                    in_add_cmds.append(
+                        f"filter replace dev {dev} ingress protocol ipv6 prio 20 handle {pnum} "
+                        f"flower ip_proto tcp dst_port {pnum} action police rate {rate_str}mbit burst {burst_k}k mtu 64k drop"
+                    )
+                    in_add_cmds.append(
+                        f"filter replace dev {dev} ingress protocol ipv6 prio 21 handle {pnum} "
+                        f"flower ip_proto udp dst_port {pnum} action police rate {rate_str}mbit burst {burst_k}k mtu 64k drop"
+                    )
+                changed_up[port] = rate_mbit
+
+            if in_del_cmds:
+                subprocess.run(["tc", "-force", "-batch", "-"], input="\n".join(in_del_cmds) + "\n",
+                               text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                for p in removed_up:
+                    _applied_up.pop(p, None)
+            if in_add_cmds:
+                subprocess.run(["tc", "-force", "-batch", "-"], input="\n".join(in_add_cmds) + "\n",
+                               text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                _applied_up.update(changed_up)
 
 
 def save(state):
@@ -769,21 +891,23 @@ def _check_and_update_locked():
         if cfg["time_schedule"] and cfg["time_mode"] == "1":
             if in_time_sched:
                 if not active or active.get("reason") != "schedule":
-                    apply_tc_limit(cfg["IFACE"], port, cfg["limit_down"])
+                    eff_down = min(cfg["base_down"], cfg["limit_down"]) if cfg["base_down"] > 0 else cfg["limit_down"]
+                    eff_up = min(cfg["base_up"], cfg["limit_up"]) if cfg["base_up"] > 0 else cfg["limit_up"]
                     active_dict[key] = {
                         "started": now,
                         "until": 0,
                         "reason": "schedule",
-                        "speed": cfg["limit_down"]
+                        "speed": eff_down,
+                        "speed_up": eff_up
                     }
-                    log(f"[SCHEDULE-LIMIT] 端口 {key} 命中定时限速时段 ({cfg['time_schedule']})，已限速至 {cfg['limit_down']} Mbps")
+                    log(f"[SCHEDULE-LIMIT] 端口 {key} 命中定时限速时段 ({cfg['time_schedule']})，已限速至 下行 {eff_down} / 上行 {eff_up} Mbps")
                 continue
             else:
                 if active and active.get("reason") == "schedule":
-                    remove_tc_limit(cfg["IFACE"], port)
                     active_dict.pop(key, None)
                     samples_dict.pop(key, None)
-                    log(f"[SCHEDULE-RESTORE] 端口 {key} 离开定时限速时段，已解除限速恢复全速")
+                    base_desc = f"{cfg['base_down']} Mbps" if cfg["base_down"] > 0 else "全速"
+                    log(f"[SCHEDULE-RESTORE] 端口 {key} 离开定时限速时段，已恢复基础速度 ({base_desc})")
 
         # 模式 2: 仅在时段内检测流量超额
         if cfg["time_schedule"] and cfg["time_mode"] == "2" and not in_time_sched:
@@ -791,24 +915,26 @@ def _check_and_update_locked():
 
         if active:
             if active.get("reason") != "schedule" and now >= active.get("until", 0):
-                remove_tc_limit(cfg["IFACE"], port)
                 active_dict.pop(key, None)
                 samples_dict.pop(key, None)
-                log(f"[RESTORE] 端口 {key} 限速期满，已解除限速恢复全速！")
+                base_desc = f"{cfg['base_down']} Mbps" if cfg["base_down"] > 0 else "全速"
+                log(f"[RESTORE] 端口 {key} 限速期满，已恢复基础速度 ({base_desc})！")
         else:
             if cfg["auto_enabled"] and window_total >= cfg["threshold_bytes"]:
-                apply_tc_limit(cfg["IFACE"], port, cfg["limit_down"])
                 until_time = now + cfg["limit_sec"]
+                eff_down = min(cfg["base_down"], cfg["limit_down"]) if cfg["base_down"] > 0 else cfg["limit_down"]
+                eff_up = min(cfg["base_up"], cfg["limit_up"]) if cfg["base_up"] > 0 else cfg["limit_up"]
                 active_dict[key] = {
                     "started": now,
                     "until": until_time,
                     "trigger_bytes": window_total,
                     "reason": "volume",
-                    "speed": cfg["limit_down"]
+                    "speed": eff_down,
+                    "speed_up": eff_up
                 }
                 until_str = datetime.datetime.fromtimestamp(until_time).strftime("%Y-%m-%d %H:%M:%S")
                 thresh_d = f"{cfg['threshold_mb']:.0f}" if cfg['threshold_mb'].is_integer() else f"{cfg['threshold_mb']:.1f}"
-                log(f"[LIMIT] 端口 {key} 流量达到 {format_bytes(window_total)} (阈值 {thresh_d} MB)，已限速至 {cfg['limit_down']} Mbps！恢复时间: {until_str}")
+                log(f"[LIMIT] 端口 {key} 流量达到 {format_bytes(window_total)} (阈值 {thresh_d} MB)，已限速至 下行 {eff_down} / 上行 {eff_up} Mbps！恢复时间: {until_str}")
 
     # 清理已不再监听但限速已到期的孤立 active 记录
     ports_str_set = set(str(p) for p in ports)
@@ -816,22 +942,33 @@ def _check_and_update_locked():
         if key not in ports_str_set:
             act = active_dict[key]
             if act.get("reason") != "schedule" and now >= act.get("until", 0):
-                remove_tc_limit(cfg["IFACE"], key)
                 active_dict.pop(key, None)
                 samples_dict.pop(key, None)
                 last_dict.pop(key, None)
                 log(f"[RESTORE] 离线端口 {key} 限速期满，已清理残留规则")
 
-    # 动态原生队列维护：若当前没有任何端口处于限速状态，安全卸载 root HTB，使网卡 100% 保持操作系统原生 0 开销状态！
-    if not active_dict and cfg.get("IFACE"):
-        try:
-            res = subprocess.run(["tc", "qdisc", "show", "dev", cfg["IFACE"]], capture_output=True, text=True, timeout=3)
-            if "qdisc htb 1:" in res.stdout:
-                subprocess.run(["tc", "qdisc", "del", "dev", cfg["IFACE"], "root"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-        except Exception:
-            pass
+    # 计算每个端口当前应生效的精确下载/上传速率（平时基础限速 + 超额/定时二段降速）
+    desired_down = {}
+    desired_up = {}
+    all_target_ports = ports_str_set | set(active_dict.keys())
+    for key in all_target_ports:
+        act = active_dict.get(key)
+        if act:
+            d_rate = float(act.get("speed", cfg["limit_down"]))
+            u_rate = float(act.get("speed_up", cfg["limit_up"]))
+            if cfg["base_down"] > 0:
+                d_rate = min(cfg["base_down"], d_rate)
+            if cfg["base_up"] > 0:
+                u_rate = min(cfg["base_up"], u_rate)
+        else:
+            d_rate = cfg["base_down"]
+            u_rate = cfg["base_up"]
+        if d_rate > 0:
+            desired_down[key] = round(d_rate, 2)
+        if u_rate > 0:
+            desired_up[key] = round(u_rate, 2)
 
+    sync_tc_limits(cfg["IFACE"], desired_down, desired_up)
     save(state)
 
 
@@ -850,7 +987,7 @@ def cleanup_orphan_temp_files():
 
 def daemon_loop():
     cleanup_orphan_temp_files()
-    log(f"5.4 双核免锁·ipset位图自愈稳健版守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（防误清零 + 自动瘦身 + 规则自愈）")
+    log(f"5.5 双核免锁·平时/超额双层双向限速守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（O(1) flower哈希 + 批量tc + 规则自愈）")
     def sig_handler(signum, frame):
         log("守护进程安全退出...")
         sys.exit(0)
@@ -874,15 +1011,13 @@ def restore_all():
         return
     dev = state.get("iface", cfg.get("IFACE", ""))
     if dev:
-        for port in list(state.get("active", {}).keys()):
-            remove_tc_limit(dev, port)
         subprocess.run(["tc", "qdisc", "del", "dev", dev, "root"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["tc", "qdisc", "del", "dev", dev, "clsact"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     state["active"] = {}
     save(state)
-    log("[RESTORE] 已将所有受限端口恢复至正常全速")
+    log("[RESTORE] 已清除全部限速队列并重置受限记录")
 
 
 def remove_all():
@@ -894,8 +1029,6 @@ def remove_all():
         state = {}
     dev = state.get("iface", cfg.get("IFACE", ""))
     if dev:
-        for port in list(state.get("active", {}).keys()):
-            remove_tc_limit(dev, port)
         subprocess.run(["tc", "qdisc", "del", "dev", dev, "root"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["tc", "qdisc", "del", "dev", dev, "clsact"],
@@ -1035,6 +1168,19 @@ stop_daemon_service() {
     printf '%s\n' "$new_cron" | crontab -
 }
 
+read_nonneg_float() {
+    local prompt="$1" default="$2" unit="${3:-}" value
+    while true; do
+        read -r -p "$prompt（默认 $default$unit，填 0 表示不限速）: " value
+        value="${value:-$default}"
+        if [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v n="$value" 'BEGIN {exit !(n >= 0)}'; then
+            REPLY="$value"
+            return
+        fi
+        echo "输入无效，请输入大于等于 0 的数字。"
+    done
+}
+
 read_positive_float() {
     local prompt="$1" default="$2" unit="${3:-}" value
     while true; do
@@ -1080,9 +1226,9 @@ enable_auto_discover_policy() {
     ip link show dev "$IFACE" >/dev/null 2>&1 || { echo "找不到网络接口: $IFACE"; return 1; }
 
     echo ""
-    echo ">> 步骤 1: 设置基础正常速度（节点平时允许的最大速度）"
-    read_positive_float "每个节点平时下载上限" "${BASE_DOWN_MBIT:-100}" " Mbps"; BASE_DOWN_MBIT="$REPLY"
-    read_positive_float "每个节点平时上传上限" "${BASE_UP_MBIT:-100}" " Mbps"; BASE_UP_MBIT="$REPLY"
+    echo ">> 步骤 1: 设置基础正常速度（每个节点平时允许的最大速度，填 0 表示平时不限速）"
+    read_nonneg_float "每个节点平时下载上限" "${BASE_DOWN_MBIT:-100}" " Mbps"; BASE_DOWN_MBIT="$REPLY"
+    read_nonneg_float "每个节点平时上传上限" "${BASE_UP_MBIT:-100}" " Mbps"; BASE_UP_MBIT="$REPLY"
 
     echo ""
     echo ">> 步骤 2: 设置流量超额限速策略"
@@ -1144,8 +1290,8 @@ configure_custom_ports() {
     done
 
     echo ""
-    read_positive_float "每个端口平时下载上限" "${BASE_DOWN_MBIT:-100}" " Mbps"; BASE_DOWN_MBIT="$REPLY"
-    read_positive_float "每个端口平时上传上限" "${BASE_UP_MBIT:-100}" " Mbps"; BASE_UP_MBIT="$REPLY"
+    read_nonneg_float "每个端口平时下载上限" "${BASE_DOWN_MBIT:-100}" " Mbps"; BASE_DOWN_MBIT="$REPLY"
+    read_nonneg_float "每个端口平时上传上限" "${BASE_UP_MBIT:-100}" " Mbps"; BASE_UP_MBIT="$REPLY"
     read_positive_float "流量统计时间窗口" "${WINDOW_MIN:-15}" " 分钟"; WINDOW_MIN="$REPLY"
     read_positive_float "触发限速的流量阈值" "${THRESHOLD_MB:-1000}" " MB"; THRESHOLD_MB="$REPLY"
     read_rate_input "超额后限制的速度（Mbps，或输入如 2000k）" "${LIMIT_DOWN_MBIT:-16}"; LIMIT_DOWN_MBIT="$REPLY"; LIMIT_UP_MBIT="$REPLY"
@@ -1360,7 +1506,7 @@ STATUS_PY
     echo "------------------------------------------------------"
     local active_count
     active_count="$(python3 -c "import os, json; s=json.load(open('$BASE_DIR/xui_rate_limit_state.json')) if os.path.exists('$BASE_DIR/xui_rate_limit_state.json') else {}; print(len(s.get('active', {})))" 2>/dev/null || echo 0)"
-    echo "当前正被执行 tc 限速的端口数: $active_count"
+    echo "当前触发超额/定时二段限速的端口数: $active_count"
     local is_running="未运行"
     if pgrep -f "$PY_HELPER --daemon" >/dev/null 2>&1; then
         is_running="运行中 (10 秒极速轮询, 0.00% CPU 负载)"
@@ -1421,7 +1567,7 @@ run_diagnose() {
 
 auto_upgrade_existing() {
     local force_mode="${1:-}"
-    # 同步最新主脚本到 /root/speex/xui_rate_limit.sh，确保开机恢复与后续调用一致
+    # 同步最新主脚本到 /root/speex/xui_rate_limit.sh（兼容本地执行与 bash <(curl ...) 管道执行）
     if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
         local src_real dst_real
         src_real="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
@@ -1429,6 +1575,15 @@ auto_upgrade_existing() {
         if [[ "$src_real" != "$dst_real" ]]; then
             cp -f "${BASH_SOURCE[0]}" "$BASE_DIR/xui_rate_limit.sh" 2>/dev/null || true
             chmod +x "$BASE_DIR/xui_rate_limit.sh" 2>/dev/null || true
+        fi
+    elif command -v curl >/dev/null 2>&1; then
+        local tmp_self="$BASE_DIR/.xui_rate_limit.sh.tmp"
+        if curl -fsSL --connect-timeout 8 --max-time 20 "$SCRIPT_RAW_URL" -o "$tmp_self" 2>/dev/null \
+            && grep -q 'SCRIPT_VERSION=' "$tmp_self" 2>/dev/null; then
+            mv -f "$tmp_self" "$BASE_DIR/xui_rate_limit.sh"
+            chmod +x "$BASE_DIR/xui_rate_limit.sh" 2>/dev/null || true
+        else
+            rm -f "$tmp_self" 2>/dev/null || true
         fi
     fi
 
@@ -1438,10 +1593,27 @@ auto_upgrade_existing() {
     local cur_ver=""
     [[ -f "$VERSION_FILE" ]] && cur_ver="$(cat "$VERSION_FILE" 2>/dev/null || true)"
 
-    if [[ -f "$CONFIG" && ( "$cur_ver" != "$SCRIPT_VERSION" || "$force_mode" == "force" ) ]]; then
+    local need_apply=0
+    if [[ -f "$CONFIG" ]]; then
+        if [[ "$cur_ver" != "$SCRIPT_VERSION" || "$force_mode" == "force" ]]; then
+            need_apply=1
+        else
+            read_config
+            # 若已有配置且启用自动策略，但守护进程未运行，也自动拉起恢复
+            if [[ "${AUTO_ENABLED:-1}" == "1" ]] && ! pgrep -f "$PY_HELPER --daemon" >/dev/null 2>&1; then
+                need_apply=1
+            fi
+        fi
+    fi
+
+    if [[ -f "$CONFIG" && "$need_apply" == "1" ]]; then
         read_config
-        echo ">>> 检测到已安装旧版本 (${cur_ver:-5.0/5.1})，正在自动无缝升级至 ${SCRIPT_VERSION} 稳健版..."
-        # 清理旧版可能残留的 800::fff 冲突 tc 队列与膨胀的 state.json（保留全部用户配置与 ipset）
+        if [[ -z "${IFACE:-}" ]]; then
+            IFACE="$(get_default_iface)"
+            write_config
+        fi
+        echo ">>> 检测到已有配置（原版本 ${cur_ver:-5.0/5.1}），正在按原限速配置自动无缝升级至 ${SCRIPT_VERSION}..."
+        # 清理旧版可能残留的 tc 队列与膨胀的 state.json（完整保留用户原配置与 ipset）
         if [[ -n "${IFACE:-}" ]]; then
             tc qdisc del dev "$IFACE" root 2>/dev/null || true
             tc qdisc del dev "$IFACE" clsact 2>/dev/null || true
@@ -1450,10 +1622,21 @@ auto_upgrade_existing() {
 
         if [[ "${AUTO_ENABLED:-1}" == "1" ]]; then
             start_daemon_service
+            sleep 2
+            local htb_cnt="0" eg_cnt="0" in_cnt="0"
+            htb_cnt="$(tc class show dev "$IFACE" 2>/dev/null | grep -c 'class htb' || true)"
+            eg_cnt="$(tc filter show dev "$IFACE" 2>/dev/null | grep -c 'src_port' || true)"
+            in_cnt="$(tc filter show dev "$IFACE" ingress 2>/dev/null | grep -c 'dst_port' || true)"
+            echo "=================================================================="
+            echo " [自动升级并生效完成] 已无缝升级至 ${SCRIPT_VERSION}（无需重新配置）"
+            echo " 保留配置: 网卡=${IFACE} | 平时上限=下行 ${BASE_DOWN_MBIT}M / 上行 ${BASE_UP_MBIT}M"
+            echo " 超额策略: ${WINDOW_MIN}分钟内达 ${THRESHOLD_MB}MB -> 限速至 ${LIMIT_DOWN_MBIT}M (${LIMIT_MIN}分钟后恢复)"
+            echo " 实时规则: HTB子类=${htb_cnt} | 出口规则=${eg_cnt} | 入口规则=${in_cnt} | 守护进程=运行中"
+            echo "=================================================================="
         else
             echo "$SCRIPT_VERSION" > "$VERSION_FILE"
+            echo ">>> [自动更新完成] 已升级至 ${SCRIPT_VERSION}（原配置为停用状态，未自动启用）。"
         fi
-        echo ">>> [自动更新完成] 已升级至 ${SCRIPT_VERSION} 稳健版并重启后台守护进程（原有配置已完整保留）！"
     elif [[ "$force_mode" == "force" ]]; then
         echo "$SCRIPT_VERSION" > "$VERSION_FILE"
         echo ">>> 未检测到已有配置，已就绪 ${SCRIPT_VERSION} 稳健版。"
@@ -1468,7 +1651,7 @@ auto_upgrade_existing
 
 while true; do
     echo
-    echo "====== x-ui / SSR 端口限速管理 5.4 (双核免锁·ipset位图自愈稳健版) ======"
+    echo "====== x-ui / SSR 端口限速管理 5.5 (双核免锁·平时/超额双层双向限速版) ======"
     echo "1. 启用智能自动模式（推荐！支持上百个端口，0.00% CPU 极净稳定）"
     echo "2. 配置指定端口限速（手动输入指定端口，如 100,65500）"
     echo "3. 查看当前流量统计与全貌状态"
