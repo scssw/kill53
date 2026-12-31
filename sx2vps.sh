@@ -161,6 +161,42 @@ def is_native_systemd_ssr():
     return False
 
 
+def ensure_native_systemd_ssr():
+    if is_native_systemd_ssr():
+        return True
+    if not shutil.which('systemctl') or not Path('/etc/systemd/system').is_dir():
+        return False
+    if not Path('/usr/local/shadowsocksr/logrun.sh').is_file():
+        return False
+    unit = (
+        '[Unit]\n'
+        'Description=ShadowsocksR Multiuser Service\n'
+        'After=network-online.target\n'
+        'Wants=network-online.target\n\n'
+        '[Service]\n'
+        'Type=forking\n'
+        'ExecStart=/bin/bash /usr/local/shadowsocksr/logrun.sh\n'
+        'ExecStop=/bin/bash /usr/local/shadowsocksr/stop.sh\n'
+        'Restart=always\n'
+        'RestartSec=3s\n'
+        'LimitNOFILE=512000\n'
+        'TasksMax=infinity\n'
+        'TimeoutSec=20s\n'
+        'Environment="MALLOC_ARENA_MAX=2"\n\n'
+        '[Install]\n'
+        'WantedBy=multi-user.target\n'
+    )
+    try:
+        atomic_write(Path('/etc/systemd/system/ssr-bash-python.service'), unit.encode(), 0o644)
+        subprocess.run(['systemctl', 'daemon-reload'], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['systemctl', 'enable', 'ssr-bash-python.service'], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return False
+    return is_native_systemd_ssr()
+
+
 def sync_ssr_iptables():
     helper = Path('/usr/local/SSR-Bash-Python/ssr_helper.sh')
     if helper.is_file():
@@ -201,7 +237,7 @@ def stop_ssr():
 
 def start_ssr():
     sync_ssr_iptables()
-    if is_native_systemd_ssr():
+    if ensure_native_systemd_ssr():
         res = subprocess.run(['systemctl', 'start', 'ssr-bash-python.service'], check=False,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0:
@@ -209,8 +245,18 @@ def start_ssr():
             if ssr_pids():
                 return True
     if Path('/usr/local/shadowsocksr/logrun.sh').is_file():
-        subprocess.run(['bash', '/usr/local/shadowsocksr/logrun.sh'], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        started = False
+        if shutil.which('systemd-run') and Path('/run/systemd/system').is_dir():
+            res = subprocess.run(
+                ['systemd-run', '--quiet', '--collect', '--property=Type=forking',
+                 '--property=KillMode=process', '--', '/bin/bash', '/usr/local/shadowsocksr/logrun.sh'],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            if res.returncode == 0:
+                started = True
+        if not started:
+            subprocess.run(['bash', '/usr/local/shadowsocksr/logrun.sh'], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.5)
         if ssr_pids():
             return True
@@ -229,6 +275,7 @@ def start_ssr():
 
 
 def reload_ssr():
+    ensure_native_systemd_ssr()
     helper = Path('/usr/local/SSR-Bash-Python/ssr_helper.sh')
     if helper.is_file():
         res = subprocess.run(
@@ -236,7 +283,9 @@ def reload_ssr():
             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         if res.returncode == 0:
-            return True
+            time.sleep(0.3)
+            if ssr_pids():
+                return True
     return restart_ssr()
 
 
@@ -366,14 +415,16 @@ def reset_peer_traffic(peer):
         pass
     py_cmd = (
         "python3 -c \""
-        "import json, subprocess, os; "
+        "import json, subprocess, os, shutil; "
         "p = '/usr/local/shadowsocksr/mudb.json'; "
         "d = json.load(open(p)) if os.path.exists(p) else []; "
         "[x.update({'u': 0, 'd': 0}) for x in d if isinstance(x, dict)]; "
         "open(p, 'w').write(json.dumps(d)) if d else None; "
-        "subprocess.run(['systemctl', 'restart', 'ssr-bash-python.service'], check=False); "
-        "subprocess.run(['bash', '/usr/local/shadowsocksr/stop.sh'], check=False); "
-        "subprocess.run(['bash', '/usr/local/shadowsocksr/logrun.sh'], check=False)"
+        "native = any(os.path.isfile(u) for u in ('/etc/systemd/system/ssr-bash-python.service', '/lib/systemd/system/ssr-bash-python.service', '/usr/lib/systemd/system/ssr-bash-python.service')); "
+        "subprocess.run(['systemctl', 'restart', 'ssr-bash-python.service'], check=False) if native else ("
+        "subprocess.run(['bash', '/usr/local/shadowsocksr/stop.sh'], check=False), "
+        "(subprocess.run(['systemd-run', '--quiet', '--collect', '--property=Type=forking', '--property=KillMode=process', '--', '/bin/bash', '/usr/local/shadowsocksr/logrun.sh'], check=False) if shutil.which('systemd-run') and os.path.isdir('/run/systemd/system') else subprocess.run(['bash', '/usr/local/shadowsocksr/logrun.sh'], check=False))"
+        ")"
         "\""
     )
     try:
@@ -738,13 +789,14 @@ def read_traffic_interval(default='10min', legacy=('66min',)):
 
 
 def install_units(preserve_interval=False):
+    ensure_native_systemd_ssr()
     traffic_interval = read_traffic_interval('10min', ('66min',)) if preserve_interval else '10min'
     systemd = '''[Unit]\nDescription=Push SSR2VPS master configuration after local data changes\n\n[Path]\nPathChanged=/usr/local/shadowsocksr/mudb.json\nPathModified=/usr/local/shadowsocksr/mudb.json\nPathChanged=/usr/local/SSR-Bash-Python/timelimit.db\nPathModified=/usr/local/SSR-Bash-Python/timelimit.db\nUnit=ssr2vps-watch.service\n\n[Install]\nWantedBy=multi-user.target\n'''
-    service = '''[Unit]\nDescription=Synchronize SSR2VPS configuration\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps watch-check\n'''
+    service = '''[Unit]\nDescription=Synchronize SSR2VPS configuration\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=/usr/local/bin/ssr2vps watch-check\n'''
     timer = '''[Unit]\nDescription=Merge replica SSR traffic every %s\n\n[Timer]\nOnBootSec=%s\nOnUnitActiveSec=%s\nAccuracySec=1s\nUnit=ssr2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n''' % (traffic_interval, traffic_interval, traffic_interval)
-    night = '''[Unit]\nDescription=Merge SSR2VPS replica traffic\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps merge-traffic\n'''
+    night = '''[Unit]\nDescription=Merge SSR2VPS replica traffic\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=/usr/local/bin/ssr2vps merge-traffic\n'''
     sync_timer = '''[Unit]\nDescription=Check whether SSR2VPS peer remains bound\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=1min\nUnit=ssr2vps-sync.service\n\n[Install]\nWantedBy=timers.target\n'''
-    sync_service = '''[Unit]\nDescription=Check SSR2VPS peer binding\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/ssr2vps peer-status\n'''
+    sync_service = '''[Unit]\nDescription=Check SSR2VPS peer binding\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=/usr/local/bin/ssr2vps peer-status\n'''
     watch_timer = '''[Unit]\nDescription=Check SSR2VPS master data for missed file events\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=30s\nAccuracySec=1s\nUnit=ssr2vps-watch.service\n\n[Install]\nWantedBy=timers.target\n'''
     for path, content in ((PATH_UNIT, systemd), (SERVICE_UNIT, service), (WATCH_TIMER_UNIT, watch_timer), (TIMER_UNIT, timer), (NIGHT_UNIT, night), (SYNC_TIMER_UNIT, sync_timer), ('/etc/systemd/system/ssr2vps-sync.service', sync_service)):
         Path(path).write_text(content)
@@ -2217,11 +2269,11 @@ def read_traffic_interval(default='10min', legacy=('64min',)):
 def install_units(preserve_interval=False):
     traffic_interval = read_traffic_interval('10min', ('64min',)) if preserve_interval else '10min'
     path_content = '''[Unit]\nDescription=Watch x-ui SQLite database for xui2vps changes\n\n[Path]\nPathChanged=/etc/x-ui/x-ui.db\nPathModified=/etc/x-ui/x-ui.db\nPathChanged=/etc/x-ui/x-ui.db-wal\nPathModified=/etc/x-ui/x-ui.db-wal\nUnit=xui2vps-watch.service\n\n[Install]\nWantedBy=multi-user.target\n'''
-    service = '''[Unit]\nDescription=Synchronize x-ui configuration to xui2vps replica on local change\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps watch-check\n'''
-    sync_service = '''[Unit]\nDescription=Bidirectional x-ui configuration sync\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps push-if-changed\n'''
+    service = '''[Unit]\nDescription=Synchronize x-ui configuration to xui2vps replica on local change\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=/usr/local/bin/xui2vps watch-check\n'''
+    sync_service = '''[Unit]\nDescription=Bidirectional x-ui configuration sync\nStartLimitIntervalSec=0\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=/usr/local/bin/xui2vps push-if-changed\n'''
     timer = '''[Unit]\nDescription=Merge xui2vps replica traffic every %s\n\n[Timer]\nOnBootSec=%s\nOnUnitActiveSec=%s\nAccuracySec=1s\nUnit=xui2vps-traffic.service\n\n[Install]\nWantedBy=timers.target\n''' % (traffic_interval, traffic_interval, traffic_interval)
     sync_timer = '''[Unit]\nDescription=Retry xui2vps configuration sync\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=30s\nUnit=xui2vps-sync.service\n\n[Install]\nWantedBy=timers.target\n'''
-    night = '''[Unit]\nDescription=Merge xui2vps replica traffic\n\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/xui2vps merge-traffic\n'''
+    night = '''[Unit]\nDescription=Merge xui2vps replica traffic\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=/usr/local/bin/xui2vps merge-traffic\n'''
     for path, content in ((PATH_UNIT, path_content), (SERVICE_UNIT, service),
                           (SYNC_SERVICE_UNIT, sync_service), (TIMER_UNIT, timer),
                           (NIGHT_UNIT, night), (SYNC_TIMER_UNIT, sync_timer)):
@@ -2455,7 +2507,7 @@ rm -f "$tmp"
 trap - EXIT HUP INT TERM
 
 if [ "${1:-}" = "--upgrade" ] || [ "${1:-}" = "upgrade" ]; then
-    printf '\n开始升级 sx2vps 至 v1.1.2 ...\n'
+    printf '\n开始升级 sx2vps 至 v1.1.3 ...\n'
     /usr/local/bin/ssr2vps upgrade
     /usr/local/bin/xui2vps upgrade
     printf '\n当前同步状态：\n'
@@ -2468,7 +2520,7 @@ fi
 printf '\n当前同步状态：\n'
 /usr/local/bin/ssr2vps status-report
 /usr/local/bin/xui2vps status-report
-printf '\n主菜单 v1.1.2：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
+printf '\n主菜单 v1.1.3：\n1、SSR 同步\n2、XUI 同步\n3、同步时间修改\n0、退出\n请选择: '
 IFS= read -r choice || choice=
 case "$choice" in
     1) exec /usr/local/bin/ssr2vps menu ;;
