@@ -95,13 +95,36 @@ ensure_ssh_key() {
   fi
 }
 
-# 尝试使用密钥认证
+# 清理 known_hosts 中已变更的旧主机指纹（兼容默认 22 和自定义端口）
+clear_known_host() {
+  local host="$1"
+  local port="$2"
+  local known_hosts="$HOME/.ssh/known_hosts"
+  [[ -f "$known_hosts" ]] || return 0
+  ssh-keygen -f "$known_hosts" -R "$host" >/dev/null 2>&1 || true
+  ssh-keygen -f "$known_hosts" -R "[$host]:$port" >/dev/null 2>&1 || true
+}
+
+# 尝试使用密钥认证；若检测到目标主机指纹变更，自动清理旧 known_hosts 记录并重试
 try_key_auth() {
   local user="$1"
   local host="$2"
   local port="$3"
-  ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
-    "${user}@${host}" "true" >/dev/null 2>&1
+  local err_out rc=0
+  err_out="$(ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
+    "${user}@${host}" "true" 2>&1)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    return 0
+  fi
+  if printf '%s\n' "$err_out" | grep -qiE 'REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|Offending .* key in'; then
+    echo "检测到目标主机 ${host}:${port} 的 SSH 指纹已变更（可能已重装系统），正在自动清理旧 known_hosts 记录并重试..."
+    clear_known_host "$host" "$port"
+    rc=0
+    ssh -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
+      "${user}@${host}" "true" >/dev/null 2>&1 || rc=$?
+    return "$rc"
+  fi
+  return "$rc"
 }
 
 # 设置密钥认证
