@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# x-ui / SSR 端口限速与流量管理面板 5.5 (双核免锁·平时/超额双层双向限速稳健版)
+# x-ui / SSR 端口限速与流量管理面板 5.6 (双核免锁·平时/超额双层双向限速稳健版)
 # 彻底终结 300+ 端口下系统空载/低载时 ksoftirqd 占满 30%~50% CPU 的世纪难题：
 # 1. 彻底淘汰 1000+ 条 iptables 规则的线性遍历！改用内核级 ipset bitmap:port O(1) 哈希位图
 # 2. 无论监控 10 个端口还是 1000 个端口，全系统仅需 2 条 iptables 规则，单周期纳秒级命中！
@@ -15,7 +15,7 @@ TAG="# xui-port-rate-limit"
 PY_HELPER="$BASE_DIR/xui_rate_limit.py"
 LOG_FILE="$BASE_DIR/xui_rate_limit.log"
 VERSION_FILE="$BASE_DIR/.xui_version"
-SCRIPT_VERSION="5.5"
+SCRIPT_VERSION="5.6"
 SCRIPT_RAW_URL="https://raw.githubusercontent.com/scssw/kill53/refs/heads/main/xui_rate_limit.sh"
 SERVICE_FILE="/etc/systemd/system/xui-rate-limit.service"
 
@@ -58,13 +58,16 @@ hard_cleanup() {
     ipset destroy XUI_PORTS_IN 2>/dev/null || true
     ipset destroy XUI_PORTS_OUT 2>/dev/null || true
 
-    # 清理旧版 iptables 统计链
-    iptables -D INPUT -j XUI_LIMIT_IN 2>/dev/null || true
-    iptables -D OUTPUT -j XUI_LIMIT_OUT 2>/dev/null || true
-    iptables -F XUI_LIMIT_IN 2>/dev/null || true
-    iptables -F XUI_LIMIT_OUT 2>/dev/null || true
-    iptables -X XUI_LIMIT_IN 2>/dev/null || true
-    iptables -X XUI_LIMIT_OUT 2>/dev/null || true
+    # 清理旧版 iptables 统计链（兼容 nft / legacy 双后端残留）
+    for ipt_bin in iptables iptables-nft iptables-legacy; do
+        command -v "$ipt_bin" >/dev/null 2>&1 || continue
+        "$ipt_bin" -D INPUT -j XUI_LIMIT_IN 2>/dev/null || true
+        "$ipt_bin" -D OUTPUT -j XUI_LIMIT_OUT 2>/dev/null || true
+        "$ipt_bin" -F XUI_LIMIT_IN 2>/dev/null || true
+        "$ipt_bin" -F XUI_LIMIT_OUT 2>/dev/null || true
+        "$ipt_bin" -X XUI_LIMIT_IN 2>/dev/null || true
+        "$ipt_bin" -X XUI_LIMIT_OUT 2>/dev/null || true
+    done
 }
 
 # 基础系统组件检查与安装
@@ -79,13 +82,16 @@ install_dependencies() {
         missing+=("cron")
     fi
 
-    # 如果所有依赖均已就绪，秒级直接返回，绝不触发 apt
+    # 如果所有依赖均已就绪，仅确保内核模块加载后秒级返回，绝不触发 apt
     if [[ ${#missing[@]} -eq 0 ]]; then
+        modprobe ip_set 2>/dev/null || true
+        modprobe ip_set_bitmap_port 2>/dev/null || true
+        modprobe xt_set 2>/dev/null || true
         return 0
     fi
 
-    # 防止同一会话重复安装报错
-    if [[ -f "/dev/shm/.xui_dep_installed" ]]; then
+    # 若之前安装失败但仍缺核心依赖（如 ipset），不允许静默跳过
+    if [[ -f "/dev/shm/.xui_dep_installed" ]] && command -v ipset >/dev/null 2>&1; then
         return 0
     fi
 
@@ -108,7 +114,18 @@ install_dependencies() {
     elif command -v apk >/dev/null 2>&1; then
         apk add iproute2 iptables ipset python3 cronie >/dev/null 2>&1 || true
     fi
-    touch "/dev/shm/.xui_dep_installed" 2>/dev/null || true
+    local still_missing=0
+    for tool in tc ip ss iptables ipset python3; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            still_missing=1
+            break
+        fi
+    done
+    if [[ "$still_missing" -eq 0 ]]; then
+        touch "/dev/shm/.xui_dep_installed" 2>/dev/null || true
+    else
+        rm -f "/dev/shm/.xui_dep_installed" 2>/dev/null || true
+    fi
 
     # 预加载必要内核流控与 ipset 模块 (Debian/Ubuntu/CentOS 通用)
     modprobe ip_set 2>/dev/null || true
@@ -318,11 +335,15 @@ def init_accounting():
         subprocess.run(["ipset", "create", "XUI_PORTS_OUT", "bitmap:port", "range", "0-65535", "counters", "-exist"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # 彻底清理残留的旧版 iptables 800+ 条统计链，消除线性遍历对软中断的拖累
-        for chain, parent in (("XUI_LIMIT_IN", "INPUT"), ("XUI_LIMIT_OUT", "OUTPUT")):
-            subprocess.run(["iptables", "-D", parent, "-j", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["iptables", "-F", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["iptables", "-X", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # 彻底清理残留的旧版 iptables 统计链（兼容 nft / legacy 双后端），消除线性遍历对软中断的拖累
+        for ipt_bin in ("iptables", "iptables-nft", "iptables-legacy"):
+            for chain, parent in (("XUI_LIMIT_IN", "INPUT"), ("XUI_LIMIT_OUT", "OUTPUT")):
+                try:
+                    subprocess.run([ipt_bin, "-D", parent, "-j", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run([ipt_bin, "-F", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run([ipt_bin, "-X", chain], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except FileNotFoundError:
+                    break
 
         # 全系统仅需 2 条 iptables/ip6tables 规则，O(1) 纳秒级直通，彻底终结 1000+ 条规则线性遍历导致的 ksoftirqd 占满
         for ipt in ("iptables", "ip6tables"):
@@ -404,20 +425,54 @@ def sync_accounting_ports(ports, keep_ports=None):
             else:
                 _accounting_ready = False
     else:
-        if new_ports:
-            res_in = subprocess.run(["iptables", "-S", "XUI_LIMIT_IN"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            existing_in = set(re.findall(r'--dport (\d+)', res_in.stdout))
-            cmds = []
-            for p in new_ports:
-                if p not in existing_in:
-                    cmds.append(f"-A XUI_LIMIT_IN -p tcp --dport {p}")
-                    cmds.append(f"-A XUI_LIMIT_IN -p udp --dport {p}")
-                    cmds.append(f"-A XUI_LIMIT_OUT -p tcp --sport {p}")
-                    cmds.append(f"-A XUI_LIMIT_OUT -p udp --sport {p}")
-            if cmds:
-                batch_input = "*filter\n" + "\n".join(cmds) + "\nCOMMIT\n"
-                subprocess.run(["iptables-restore", "-n"], input=batch_input, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            _synced_ports.update(new_ports)
+        res_in = subprocess.run(["iptables", "-S", "XUI_LIMIT_IN"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        res_out = subprocess.run(["iptables", "-S", "XUI_LIMIT_OUT"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        existing_in = set(re.findall(r'--dport (\d+)', res_in.stdout))
+        existing_out = set(re.findall(r'--sport (\d+)', res_out.stdout))
+        stale_in = existing_in - keep_set
+        stale_out = existing_out - keep_set
+        missing_in = keep_set - existing_in
+        missing_out = keep_set - existing_out
+
+        cmds = []
+        # 若历史残留过多，直接整链重建（秒级清空数万条过期规则）
+        if len(stale_in) > 100 or len(stale_out) > 100:
+            cmds.append("-F XUI_LIMIT_IN")
+            cmds.append("-F XUI_LIMIT_OUT")
+            for p in sorted(keep_set, key=int):
+                cmds.append(f"-A XUI_LIMIT_IN -p tcp --dport {p}")
+                cmds.append(f"-A XUI_LIMIT_IN -p udp --dport {p}")
+                cmds.append(f"-A XUI_LIMIT_OUT -p tcp --sport {p}")
+                cmds.append(f"-A XUI_LIMIT_OUT -p udp --sport {p}")
+        else:
+            for p in sorted(stale_in, key=int):
+                cmds.append(f"-D XUI_LIMIT_IN -p tcp --dport {p}")
+                cmds.append(f"-D XUI_LIMIT_IN -p udp --dport {p}")
+            for p in sorted(stale_out, key=int):
+                cmds.append(f"-D XUI_LIMIT_OUT -p tcp --sport {p}")
+                cmds.append(f"-D XUI_LIMIT_OUT -p udp --sport {p}")
+            for p in sorted(missing_in, key=int):
+                cmds.append(f"-A XUI_LIMIT_IN -p tcp --dport {p}")
+                cmds.append(f"-A XUI_LIMIT_IN -p udp --dport {p}")
+            for p in sorted(missing_out, key=int):
+                cmds.append(f"-A XUI_LIMIT_OUT -p tcp --sport {p}")
+                cmds.append(f"-A XUI_LIMIT_OUT -p udp --sport {p}")
+
+        if cmds:
+            batch_input = "*filter\n" + "\n".join(cmds) + "\nCOMMIT\n"
+            res_rest = subprocess.run(["iptables-restore", "-n"], input=batch_input, text=True,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if res_rest.returncode != 0 and (stale_in or stale_out):
+                # 兜底：若部分单条 -D 因重复/缺失失败，直接整链重建
+                rebuild = ["-F XUI_LIMIT_IN", "-F XUI_LIMIT_OUT"]
+                for p in sorted(keep_set, key=int):
+                    rebuild.append(f"-A XUI_LIMIT_IN -p tcp --dport {p}")
+                    rebuild.append(f"-A XUI_LIMIT_IN -p udp --dport {p}")
+                    rebuild.append(f"-A XUI_LIMIT_OUT -p tcp --sport {p}")
+                    rebuild.append(f"-A XUI_LIMIT_OUT -p udp --sport {p}")
+                subprocess.run(["iptables-restore", "-n"], input="*filter\n" + "\n".join(rebuild) + "\nCOMMIT\n",
+                               text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _synced_ports = set(keep_set)
 
 
 def read_traffic_counters():
@@ -987,7 +1042,7 @@ def cleanup_orphan_temp_files():
 
 def daemon_loop():
     cleanup_orphan_temp_files()
-    log(f"5.5 双核免锁·平时/超额双层双向限速守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（O(1) flower哈希 + 批量tc + 规则自愈）")
+    log(f"5.6 双核免锁·平时/超额双层双向限速守护进程启动完毕，轮询周期: {POLL_INTERVAL} 秒（O(1) flower哈希 + 批量tc + 规则自愈）")
     def sig_handler(signum, frame):
         log("守护进程安全退出...")
         sys.exit(0)
@@ -1651,7 +1706,7 @@ auto_upgrade_existing
 
 while true; do
     echo
-    echo "====== x-ui / SSR 端口限速管理 5.5 (双核免锁·平时/超额双层双向限速版) ======"
+    echo "====== x-ui / SSR 端口限速管理 5.6 (双核免锁·平时/超额双层双向限速版) ======"
     echo "1. 启用智能自动模式（推荐！支持上百个端口，0.00% CPU 极净稳定）"
     echo "2. 配置指定端口限速（手动输入指定端口，如 100,65500）"
     echo "3. 查看当前流量统计与全貌状态"
